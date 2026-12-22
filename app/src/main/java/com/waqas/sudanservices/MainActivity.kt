@@ -1,0 +1,2073 @@
+package com.waqas.sudanservices
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.graphics.Color
+import android.graphics.Typeface
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Spinner
+import android.widget.TextView
+import android.widget.Toast
+import com.waqas.sudanservices.data.Cart
+import com.waqas.sudanservices.data.Catalog
+import com.waqas.sudanservices.data.LocalStore
+import com.waqas.sudanservices.data.Order
+import com.waqas.sudanservices.data.OrderLine
+import com.waqas.sudanservices.data.OrderStatus
+import com.waqas.sudanservices.data.Pricing
+import com.waqas.sudanservices.data.Profile
+import com.waqas.sudanservices.data.SchoolBooking
+import com.waqas.sudanservices.data.SchoolPlan
+import com.waqas.sudanservices.data.ServerSettings
+import com.waqas.sudanservices.data.ServiceType
+import com.waqas.sudanservices.data.Store
+import com.waqas.sudanservices.data.TripDirection
+import com.waqas.sudanservices.net.FirebaseClient
+import com.waqas.sudanservices.net.FirebaseConfig
+import com.waqas.sudanservices.net.FirebaseException
+import com.waqas.sudanservices.ui.Design
+import com.waqas.sudanservices.ui.IconDrawable
+import com.waqas.sudanservices.ui.IconType
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.Executors
+
+// © 2026 وقاص عباس جاويش التوم — جميع الحقوق محفوظة.
+// المالك: وقاص عباس جاويش التوم — wjaweesh@gmail.com — +966545237041
+
+/**
+ * «خدماتنا» — تطبيق خدمات سوداني: توصيل مقاضي وطلبات بقالات ومطاعم،
+ * ترحيل مدارس، طرود، صيدلية، وخدمات منزلية. مرتبط بخادم قوقل Firebase
+ * عبر REST عند تعبئة ثوابت FirebaseConfig، ويعمل كاملًا محليًا دونها.
+ */
+class MainActivity : Activity() {
+
+    private enum class Tab { HOME, ORDERS, SCHOOL, ACCOUNT }
+
+    private lateinit var local: LocalStore
+    private lateinit var profile: Profile
+    private lateinit var settings: ServerSettings
+    private val cart = Cart()
+    private var orders: MutableList<Order> = mutableListOf()
+    private var bookings: MutableList<SchoolBooking> = mutableListOf()
+
+    private lateinit var content: FrameLayout
+    private val navItems = mutableMapOf<Tab, LinearLayout>()
+    private var currentTab: Tab = Tab.HOME
+    private val stack = mutableListOf<() -> View>()
+    private val executor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        local = LocalStore(this)
+        profile = local.loadProfile()
+        settings = local.loadSettings()
+        orders = local.loadOrders()
+        bookings = local.loadBookings()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setBackgroundColor(Design.BG)
+        }
+        content = FrameLayout(this)
+        root.addView(
+            content,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        )
+        root.addView(bottomNav())
+        setContentView(root)
+        replaceRoot(Tab.HOME) { homeScreen() }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (stack.size > 1) {
+            stack.removeAt(stack.lastIndex)
+            render()
+        } else if (currentTab != Tab.HOME) {
+            replaceRoot(Tab.HOME) { homeScreen() }
+        } else {
+            super.onBackPressed()
+        }
+    }
+
+    // ---------- التنقل ----------
+
+    private fun replaceRoot(tab: Tab, builder: () -> View) {
+        currentTab = tab
+        stack.clear()
+        stack.add(builder)
+        render()
+    }
+
+    private fun go(builder: () -> View) {
+        stack.add(builder)
+        render()
+    }
+
+    private fun refresh() = render()
+
+    private fun render() {
+        val builder = stack.lastOrNull() ?: return
+        content.removeAllViews()
+        content.addView(
+            builder(),
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        updateNavHighlight()
+    }
+
+    private fun bottomNav(): View {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setBackgroundColor(Design.GREEN_DEEP)
+            setPadding(dp(8), dp(6), dp(8), dp(8))
+        }
+        val tabs = listOf(
+            Tab.HOME to (IconType.HOME to "الرئيسية"),
+            Tab.ORDERS to (IconType.RECEIPT to "طلباتي"),
+            Tab.SCHOOL to (IconType.BUS to "الترحيل"),
+            Tab.ACCOUNT to (IconType.USER to "حسابي")
+        )
+        tabs.forEach { (tab, iconAndLabel) ->
+            val (icon, label) = iconAndLabel
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(4), dp(6), dp(4), dp(4))
+                tag = label
+            }
+            val image = ImageView(this).apply {
+                setImageDrawable(IconDrawable(icon, Color.WHITE, Design.GOLD))
+                layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
+            }
+            val text = tv(label, 12f, Color.WHITE, bold = true).apply {
+                gravity = Gravity.CENTER
+            }
+            item.addView(image)
+            item.addView(text)
+            Design.pressable(item)
+            item.setOnClickListener {
+                when (tab) {
+                    Tab.HOME -> replaceRoot(Tab.HOME) { homeScreen() }
+                    Tab.ORDERS -> replaceRoot(Tab.ORDERS) { ordersScreen() }
+                    Tab.SCHOOL -> replaceRoot(Tab.SCHOOL) { schoolScreen() }
+                    Tab.ACCOUNT -> replaceRoot(Tab.ACCOUNT) { accountScreen() }
+                }
+            }
+            navItems[tab] = item
+            bar.addView(
+                item,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+        }
+        return bar
+    }
+
+    private fun updateNavHighlight() {
+        navItems.forEach { (tab, item) ->
+            val selected = tab == currentTab
+            item.background = if (selected) {
+                Design.pill(this, Design.withAlpha(Design.GOLD, 46))
+            } else {
+                null
+            }
+            item.alpha = if (selected) 1f else 0.72f
+        }
+    }
+
+    // ---------- مساعدات بناء الواجهة ----------
+
+    private fun dp(value: Int): Int = Design.dp(this, value)
+
+    private fun tv(
+        text: String,
+        sizeSp: Float = 15f,
+        color: Int = Design.INK,
+        bold: Boolean = false
+    ): TextView = TextView(this).apply {
+        this.text = text
+        textSize = sizeSp
+        setTextColor(color)
+        if (bold) setTypeface(typeface, Typeface.BOLD)
+        layoutDirection = View.LAYOUT_DIRECTION_RTL
+    }
+
+    private fun btn(
+        text: String,
+        style: Design.BtnStyle = Design.BtnStyle.PRIMARY,
+        onClick: () -> Unit
+    ): Button = Button(this).apply {
+        this.text = text
+        textSize = 15f
+        isAllCaps = false
+        setTypeface(typeface, Typeface.BOLD)
+        setTextColor(style.textColor)
+        background = Design.glowButton(this@MainActivity, style)
+        setPadding(dp(18), dp(12), dp(18), dp(12))
+        Design.pressable(this)
+        setOnClickListener { onClick() }
+    }
+
+    private fun iconBadge(
+        type: IconType,
+        bg: Int,
+        fg: Int,
+        sizeDp: Int = 54,
+        accent: Int = Design.GOLD
+    ): FrameLayout {
+        val frame = FrameLayout(this).apply {
+            background = Design.circle(bg)
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+        }
+        val image = ImageView(this).apply {
+            setImageDrawable(IconDrawable(type, fg, accent))
+            val pad = dp(sizeDp / 4)
+            setPadding(pad, pad, pad, pad)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        frame.addView(image)
+        return frame
+    }
+
+    private fun cardBox(fill: Int = Design.CARD): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        layoutDirection = View.LAYOUT_DIRECTION_RTL
+        background = Design.card(this@MainActivity, 20, fill)
+        setPadding(dp(16), dp(14), dp(16), dp(14))
+        elevation = dp(2).toFloat()
+    }
+
+    private fun sectionTitle(text: String, actionLabel: String? = null, action: (() -> Unit)? = null): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(14), dp(4), dp(8))
+        }
+        row.addView(
+            tv(text, 18f, Design.GREEN_DEEP, bold = true),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        if (actionLabel != null && action != null) {
+            val link = tv(actionLabel, 13f, Design.GREEN, bold = true).apply {
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                Design.pressable(this)
+                setOnClickListener { action() }
+            }
+            row.addView(link)
+        }
+        return row
+    }
+
+    private fun input(
+        hint: String,
+        initial: String = "",
+        inputType: Int = InputType.TYPE_CLASS_TEXT,
+        singleLine: Boolean = true
+    ): EditText = EditText(this).apply {
+        this.hint = hint
+        setText(initial)
+        textSize = 15f
+        setTextColor(Design.INK)
+        setHintTextColor(Design.MUTED)
+        background = Design.inputBackground(this@MainActivity)
+        setPadding(dp(14), dp(12), dp(14), dp(12))
+        this.inputType = inputType
+        isSingleLine = singleLine
+        if (!singleLine) minLines = 2
+        layoutDirection = View.LAYOUT_DIRECTION_RTL
+        textAlignment = View.TEXT_ALIGNMENT_VIEW_START
+    }
+
+    private fun spinner(options: List<String>, selectedIndex: Int = 0): Spinner {
+        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, options)
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        return Spinner(this).apply {
+            this.adapter = adapter
+            setSelection(selectedIndex.coerceIn(0, options.lastIndex.coerceAtLeast(0)))
+            background = Design.inputBackground(this@MainActivity)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+    }
+
+    /** مجموعة شرائح اختيار واحدة؛ تحدّث مظهرها والسعر دون إعادة بناء الشاشة. */
+    private fun chipGroup(
+        options: List<String>,
+        initial: Int,
+        onSelect: (Int) -> Unit
+    ): LinearLayout {
+        var selected = initial
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val chips = mutableListOf<TextView>()
+        fun paint() {
+            chips.forEachIndexed { index, chip ->
+                val isSelected = index == selected
+                chip.background = Design.pill(
+                    this@MainActivity,
+                    if (isSelected) Design.GREEN else Design.CARD,
+                    if (isSelected) Design.GOLD else Design.LINE
+                )
+                chip.setTextColor(if (isSelected) Color.WHITE else Design.INK)
+            }
+        }
+        options.forEachIndexed { index, label ->
+            val chip = tv(label, 14f, Design.INK, bold = true).apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                Design.pressable(this)
+                setOnClickListener {
+                    selected = index
+                    paint()
+                    onSelect(index)
+                }
+            }
+            chips.add(chip)
+            val params = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            params.marginStart = if (index == 0) 0 else dp(8)
+            row.addView(chip, params)
+        }
+        paint()
+        return row
+    }
+
+    private fun scrollPage(contentLayout: LinearLayout): ScrollView = ScrollView(this).apply {
+        isFillViewport = true
+        addView(
+            contentLayout,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+    }
+
+    private fun pageColumn(paddingDp: Int = 16): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        layoutDirection = View.LAYOUT_DIRECTION_RTL
+        setPadding(dp(paddingDp), dp(12), dp(paddingDp), dp(24))
+    }
+
+    private fun spacer(heightDp: Int): View = View(this).apply {
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp)
+        )
+    }
+
+    private fun fullWidth(view: View, topMarginDp: Int = 0): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(topMarginDp) }
+
+    private fun toast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+    }
+
+    private fun confirm(title: String, message: String, onYes: () -> Unit) {
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setPositiveButton("نعم") { _, _ -> onYes() }
+            .setNegativeButton("تراجع", null)
+            .show()
+    }
+
+    private fun formatDate(millis: Long): String =
+        SimpleDateFormat("yyyy/MM/dd — HH:mm", Locale.US).format(Date(millis))
+
+    /** شارة الوضع التجريبي: تظهر فقط إن لم تُعبَّأ ثوابت الخادم. */
+    private fun demoBadge(): TextView = tv("الوضع التجريبي — الطلبات تُحفظ على الجهاز", 12f, Design.GOLD_DEEP, bold = true).apply {
+        background = Design.pill(this@MainActivity, Design.GOLD_SOFT, Design.GOLD)
+        setPadding(dp(12), dp(6), dp(12), dp(6))
+        gravity = Gravity.CENTER
+    }
+
+    private fun statusChip(status: OrderStatus): TextView {
+        val (bg, fg) = when (status) {
+            OrderStatus.REVIEW -> Design.GOLD_SOFT to Design.GOLD_DEEP
+            OrderStatus.PREPARING -> Design.SKY_SOFT to Design.SKY
+            OrderStatus.ON_WAY -> Design.VIOLET_SOFT to Design.VIOLET
+            OrderStatus.DELIVERED -> Design.GREEN_SOFT to Design.GREEN
+            OrderStatus.CANCELLED -> Design.RED_SOFT to Design.RED
+        }
+        return tv(status.label, 12f, fg, bold = true).apply {
+            background = Design.pill(this@MainActivity, bg)
+            setPadding(dp(12), dp(5), dp(12), dp(5))
+            gravity = Gravity.CENTER
+        }
+    }
+
+    /** ينفّذ عمل شبكة في خيط خلفي؛ يعيد رسالة خطأ عربية أو null عند النجاح. */
+    private fun runAsync(work: () -> String?, done: (String?) -> Unit) {
+        executor.execute {
+            val error = try {
+                work()
+            } catch (e: FirebaseException) {
+                e.message ?: "حدث خطأ في الخادم."
+            } catch (e: Exception) {
+                "حدث خطأ غير متوقع، حاول مجددًا."
+            }
+            mainHandler.post { done(error) }
+        }
+    }
+
+    private fun newId(prefix: String): String =
+        prefix + "-" + UUID.randomUUID().toString().take(8)
+
+    // ---------- الشاشة الرئيسية ----------
+
+    private fun homeScreen(): View {
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+
+        // الترويسة
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            background = Design.headerBackground(this@MainActivity)
+            setPadding(dp(18), dp(20), dp(18), dp(22))
+        }
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        titleRow.addView(iconBadge(IconType.BASKET, Design.GOLD, Design.GREEN_DEEP, 52, Design.GREEN_DEEP))
+        val titleTexts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(dp(12), 0, 0, 0)
+        }
+        titleTexts.addView(tv("خدماتنا", 26f, Color.WHITE, bold = true))
+        titleTexts.addView(
+            tv("مقاضيك ومطعمك وترحيل أولادك… لباب البيت", 13f, Design.GOLD)
+        )
+        titleRow.addView(
+            titleTexts,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        header.addView(titleRow)
+        header.addView(spacer(12))
+        val greeting = if (profile.name.isNotBlank()) {
+            "أهلًا ${profile.name}، شنو محتاج اليوم؟"
+        } else {
+            "أهلًا بيك، شنو محتاج اليوم؟"
+        }
+        header.addView(tv(greeting, 16f, Color.WHITE, bold = true))
+        val areaLabel = profile.area.ifBlank { "الخرطوم — أم درمان — بحري" }
+        header.addView(tv("التوصيل إلى: $areaLabel", 13f, Design.withAlpha(Color.WHITE, 200)))
+        if (!settings.isConfigured) {
+            header.addView(spacer(10))
+            header.addView(demoBadge(), fullWidth(demoBadge()))
+        }
+        page.addView(header)
+
+        val body = pageColumn()
+        // البحث
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val searchInput = input("ابحث عن بقالة، مطعم، أو منتج…")
+        searchRow.addView(
+            searchInput,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        val searchBtn = btn("ابحث", Design.BtnStyle.ACCENT) {
+            val query = searchInput.text.toString().trim()
+            if (query.isBlank()) {
+                toast("اكتب كلمة للبحث أولًا.")
+            } else {
+                go { searchResultsScreen(query) }
+            }
+        }
+        val searchParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        searchParams.marginStart = dp(8)
+        searchRow.addView(searchBtn, searchParams)
+        body.addView(searchRow)
+
+        // الخدمات
+        body.addView(sectionTitle("خدماتنا ليك"))
+        val services = listOf(
+            ServiceTile("مقاضي وبقالات", "خضار ولحوم ومواد البيت", IconType.BASKET, Design.GREEN_SOFT, Design.GREEN) {
+                go { storeListScreen(ServiceType.GROCERY) }
+            },
+            ServiceTile("طلبات مطاعم", "فول، مشويات، أسماك، عصائر", IconType.CLOCHE, Design.RED_SOFT, Design.RED) {
+                go { storeListScreen(ServiceType.RESTAURANT) }
+            },
+            ServiceTile("ترحيل مدارس", "اشتراك أسبوعي أو شهري", IconType.BUS, Design.SKY_SOFT, Design.SKY) {
+                replaceRoot(Tab.SCHOOL) { schoolScreen() }
+            },
+            ServiceTile("توصيل طرود", "من باب لباب داخل العاصمة", IconType.BOX, Design.GOLD_SOFT, Design.GOLD_DEEP) {
+                go { quickServiceScreen(ServiceType.PARCEL) }
+            },
+            ServiceTile("صيدلية", "أدوية ومستلزمات عناية", IconType.PHARMACY, Design.GREEN_SOFT, Design.GREEN) {
+                go { quickServiceScreen(ServiceType.PHARMACY) }
+            },
+            ServiceTile("خدمات منزلية", "سباكة، كهرباء، تنظيف", IconType.WRENCH, Design.VIOLET_SOFT, Design.VIOLET) {
+                go { homeServicesScreen() }
+            }
+        )
+        services.chunked(3).forEach { rowTiles ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
+            }
+            rowTiles.forEachIndexed { index, tile ->
+                val card = cardBox().apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    setPadding(dp(8), dp(14), dp(8), dp(12))
+                    Design.pressable(this)
+                    setOnClickListener { tile.onClick() }
+                }
+                card.addView(iconBadge(tile.icon, tile.bg, tile.fg, 54))
+                card.addView(spacer(8))
+                card.addView(tv(tile.title, 14f, Design.INK, bold = true).apply {
+                    gravity = Gravity.CENTER
+                })
+                card.addView(tv(tile.subtitle, 11f, Design.MUTED).apply {
+                    gravity = Gravity.CENTER
+                })
+                val params = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                if (index > 0) params.marginStart = dp(10)
+                row.addView(card, params)
+            }
+            body.addView(row, fullWidth(row, topMarginDp = 10))
+        }
+
+        // العروض
+        body.addView(sectionTitle("عروض تستاهل"))
+        val offersScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val offersRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        Catalog.offers.forEachIndexed { index, offer ->
+            val card = cardBox(Design.GREEN_DEEP).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(240), ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+            card.addView(tv(offer.badge, 11f, Design.GOLD, bold = true))
+            card.addView(tv(offer.title, 17f, Color.WHITE, bold = true))
+            card.addView(tv(offer.subtitle, 13f, Design.withAlpha(Color.WHITE, 210)))
+            val wrapper = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                if (index > 0) setPadding(dp(10), 0, 0, 0)
+            }
+            wrapper.addView(card)
+            offersRow.addView(wrapper)
+        }
+        offersScroll.addView(offersRow)
+        body.addView(offersScroll)
+
+        // قريب منك
+        body.addView(sectionTitle("قريب منك", "كل البقالات") {
+            go { storeListScreen(ServiceType.GROCERY) }
+        })
+        Catalog.allStores.sortedByDescending { it.rating }.take(5).forEach { store ->
+            body.addView(storeCard(store), fullWidth(storeCard(store), topMarginDp = 10))
+        }
+
+        page.addView(scrollPage(body))
+        return page
+    }
+
+    private data class ServiceTile(
+        val title: String,
+        val subtitle: String,
+        val icon: IconType,
+        val bg: Int,
+        val fg: Int,
+        val onClick: () -> Unit
+    )
+
+    private fun storeCard(store: Store): View {
+        val card = cardBox()
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val isGrocery = store.type == ServiceType.GROCERY
+        row.addView(
+            iconBadge(
+                if (isGrocery) IconType.BASKET else IconType.CLOCHE,
+                if (isGrocery) Design.GREEN_SOFT else Design.RED_SOFT,
+                if (isGrocery) Design.GREEN else Design.RED,
+                56
+            )
+        )
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(dp(12), 0, 0, 0)
+        }
+        texts.addView(tv(store.name, 16f, Design.INK, bold = true))
+        texts.addView(tv(store.tagline, 13f, Design.MUTED))
+        texts.addView(
+            tv(
+                "${store.area} • ${store.deliveryMinutes} دقيقة • توصيل ${Pricing.formatSdg(store.deliveryFee)}",
+                12f, Design.MUTED
+            )
+        )
+        row.addView(
+            texts,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        val rating = tv("★ ${store.rating}", 14f, Design.GOLD_DEEP, bold = true).apply {
+            background = Design.pill(this@MainActivity, Design.GOLD_SOFT)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+        }
+        row.addView(rating)
+        card.addView(row)
+        Design.pressable(card)
+        card.setOnClickListener { go { storeDetailScreen(store) } }
+        return card
+    }
+
+    private fun screenHeader(title: String, subtitle: String = ""): View {
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            gravity = Gravity.CENTER_VERTICAL
+            background = Design.headerBackground(this@MainActivity)
+            setPadding(dp(14), dp(16), dp(18), dp(20))
+        }
+        val back = tv("›", 30f, Color.WHITE, bold = true).apply {
+            gravity = Gravity.CENTER
+            background = Design.circle(Design.withAlpha(Color.WHITE, 40))
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            Design.pressable(this)
+            setOnClickListener { onBackPressed() }
+        }
+        header.addView(back)
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(dp(12), 0, 0, 0)
+        }
+        texts.addView(tv(title, 20f, Color.WHITE, bold = true))
+        if (subtitle.isNotBlank()) {
+            texts.addView(tv(subtitle, 13f, Design.GOLD))
+        }
+        header.addView(
+            texts,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        return header
+    }
+
+    private fun searchResultsScreen(query: String): View {
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        page.addView(screenHeader("نتائج البحث", "عن: $query"))
+        val body = pageColumn()
+        val matchingStores = Catalog.allStores.filter { store ->
+            store.name.contains(query) || store.area.contains(query) ||
+                store.products.any { it.name.contains(query) }
+        }
+        if (matchingStores.isEmpty()) {
+            body.addView(spacer(24))
+            body.addView(tv("ما لقينا نتائج عن «$query». جرّب كلمة تانية.", 15f, Design.MUTED).apply {
+                gravity = Gravity.CENTER
+            })
+        } else {
+            matchingStores.forEach { store ->
+                body.addView(storeCard(store), fullWidth(storeCard(store), topMarginDp = 10))
+                val hits = store.products.filter { it.name.contains(query) }.take(3)
+                hits.forEach { product ->
+                    body.addView(
+                        tv(
+                            "• ${product.name} — ${Pricing.formatSdg(product.price)} / ${product.unit} في ${store.name}",
+                            13f, Design.MUTED
+                        ).apply { setPadding(dp(10), dp(4), dp(10), 0) }
+                    )
+                }
+            }
+        }
+        page.addView(scrollPage(body))
+        return page
+    }
+
+    // ---------- المتاجر والمنتجات ----------
+
+    private fun storeListScreen(type: ServiceType): View {
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val isGrocery = type == ServiceType.GROCERY
+        page.addView(
+            screenHeader(
+                if (isGrocery) "المقاضي والبقالات" else "المطاعم",
+                if (isGrocery) "اختر بقالة وابدأ طلبك" else "اختر مطعمًا واطلب أكلك"
+            )
+        )
+        val body = pageColumn()
+        val stores = if (isGrocery) Catalog.groceryStores else Catalog.restaurants
+        stores.forEach { store ->
+            body.addView(storeCard(store), fullWidth(storeCard(store), topMarginDp = 10))
+        }
+        page.addView(scrollPage(body))
+        return page
+    }
+
+    private fun storeDetailScreen(store: Store): View {
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        page.addView(screenHeader(store.name, "${store.area} • ★ ${store.rating} • ${store.deliveryMinutes} دقيقة"))
+
+        val body = pageColumn()
+        val info = cardBox(Design.GOLD_SOFT)
+        info.addView(tv(store.tagline, 14f, Design.INK, bold = true))
+        info.addView(
+            tv(
+                "رسوم التوصيل ${Pricing.formatSdg(store.deliveryFee)} • الحد الأدنى ${Pricing.formatSdg(store.minOrder)} • " +
+                    "توصيل مجاني فوق ${Pricing.formatSdg(Cart.FREE_DELIVERY_THRESHOLD)}",
+                13f, Design.MUTED
+            )
+        )
+        body.addView(info, fullWidth(info))
+
+        val productsBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val cartBarBox = FrameLayout(this)
+
+        fun renderCartBar() {
+            cartBarBox.removeAllViews()
+            if (!cart.isEmpty && cart.store?.id == store.id) {
+                val bar = btn(
+                    "عرض السلة • ${cart.itemCount} صنف • ${Pricing.formatSdg(cart.total)}",
+                    Design.BtnStyle.ACCENT
+                ) { go { checkoutScreen() } }
+                val params = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                params.setMargins(dp(16), dp(8), dp(16), dp(12))
+                cartBarBox.addView(bar, params)
+            }
+        }
+
+        fun renderProducts(category: String?) {
+            productsBox.removeAllViews()
+            val visible = store.products.filter { category == null || it.category == category }
+            visible.forEach { product ->
+                val card = cardBox()
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutDirection = View.LAYOUT_DIRECTION_RTL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val texts = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutDirection = View.LAYOUT_DIRECTION_RTL
+                }
+                texts.addView(tv(product.name, 15f, Design.INK, bold = true))
+                if (product.description.isNotBlank()) {
+                    texts.addView(tv(product.description, 12f, Design.MUTED))
+                }
+                texts.addView(
+                    tv(
+                        "${Pricing.formatSdg(product.price)} / ${product.unit}",
+                        14f, Design.GREEN, bold = true
+                    )
+                )
+                row.addView(
+                    texts,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                )
+                row.addView(qtyStepper(store, product.id) {
+                    renderProducts(category)
+                    renderCartBar()
+                })
+                card.addView(row)
+                productsBox.addView(card, fullWidth(card, topMarginDp = 10))
+            }
+        }
+
+        val categories = listOf<String?>(null) + store.products.map { it.category }.distinct()
+        var selectedCategory: String? = null
+        val chipsScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val chipsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(0, dp(12), 0, dp(2))
+        }
+        val chipViews = mutableListOf<Pair<String?, TextView>>()
+        fun paintChips() {
+            chipViews.forEach { (category, chip) ->
+                val isSelected = category == selectedCategory
+                chip.background = Design.pill(
+                    this@MainActivity,
+                    if (isSelected) Design.GREEN else Design.CARD,
+                    if (isSelected) Design.GOLD else Design.LINE
+                )
+                chip.setTextColor(if (isSelected) Color.WHITE else Design.INK)
+            }
+        }
+        categories.forEach { category ->
+            val chip = tv(category ?: "الكل", 13f, Design.INK, bold = true).apply {
+                setPadding(dp(16), dp(9), dp(16), dp(9))
+                Design.pressable(this)
+                setOnClickListener {
+                    selectedCategory = category
+                    paintChips()
+                    renderProducts(category)
+                }
+            }
+            chipViews.add(category to chip)
+            val wrapper = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, 0, dp(8), 0)
+            }
+            wrapper.addView(chip)
+            chipsRow.addView(wrapper)
+        }
+        paintChips()
+        chipsScroll.addView(chipsRow)
+        body.addView(chipsScroll)
+        body.addView(productsBox)
+        renderProducts(null)
+
+        page.addView(
+            scrollPage(body),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        )
+        page.addView(cartBarBox)
+        renderCartBar()
+        return page
+    }
+
+    /** عدّاد كمية + / − مرتبط بالسلة. */
+    private fun qtyStepper(store: Store, productId: String, onChanged: () -> Unit): View {
+        val product = store.products.first { it.id == productId }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        fun roundButton(label: String, filled: Boolean, onClick: () -> Unit): TextView =
+            tv(label, 20f, if (filled) Color.WHITE else Design.GREEN, bold = true).apply {
+                gravity = Gravity.CENTER
+                background = Design.circle(
+                    if (filled) Design.GREEN else Design.GREEN_SOFT,
+                    if (filled) Design.GOLD else Design.LINE,
+                    1, this@MainActivity
+                )
+                layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+                Design.pressable(this)
+                setOnClickListener { onClick() }
+            }
+        val quantity = if (cart.store?.id == store.id) cart.quantityOf(productId) else 0
+        if (quantity == 0) {
+            row.addView(roundButton("+", filled = true) {
+                val cleared = cart.add(store, product)
+                if (cleared) toast("بدأنا سلة جديدة من ${store.name}، لأن الطلب من متجر واحد.")
+                onChanged()
+            })
+        } else {
+            row.addView(roundButton("+", filled = true) {
+                cart.add(store, product)
+                onChanged()
+            })
+            row.addView(tv("$quantity", 16f, Design.INK, bold = true).apply {
+                gravity = Gravity.CENTER
+                minWidth = dp(36)
+            })
+            row.addView(roundButton("−", filled = false) {
+                cart.decrement(productId)
+                onChanged()
+            })
+        }
+        return row
+    }
+
+    // ---------- السلة وإتمام الطلب ----------
+
+    private fun checkoutScreen(): View {
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val store = cart.store
+        page.addView(screenHeader("سلة الطلب", store?.name ?: ""))
+        val body = pageColumn()
+
+        if (store == null || cart.isEmpty) {
+            body.addView(spacer(24))
+            body.addView(tv("السلة فارغة. ارجع واختر أصنافك أولًا.", 15f, Design.MUTED).apply {
+                gravity = Gravity.CENTER
+            })
+            page.addView(scrollPage(body))
+            return page
+        }
+
+        val linesBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val summaryBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        lateinit var confirmButton: Button
+
+        fun renderSummary() {
+            summaryBox.removeAllViews()
+            val card = cardBox()
+            fun summaryRow(label: String, value: String, bold: Boolean = false, color: Int = Design.INK) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutDirection = View.LAYOUT_DIRECTION_RTL
+                    setPadding(0, dp(3), 0, dp(3))
+                }
+                row.addView(
+                    tv(label, 14f, Design.MUTED, bold),
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                )
+                row.addView(tv(value, 14f, color, bold))
+                card.addView(row)
+            }
+            summaryRow("المجموع الفرعي", Pricing.formatSdg(cart.subtotal))
+            summaryRow(
+                "رسوم التوصيل",
+                if (cart.deliveryFee == 0L) "مجاني" else Pricing.formatSdg(cart.deliveryFee),
+                color = if (cart.deliveryFee == 0L) Design.GREEN else Design.INK
+            )
+            if (cart.deliveryFee > 0) {
+                val remaining = Cart.FREE_DELIVERY_THRESHOLD - cart.subtotal
+                card.addView(
+                    tv(
+                        "أضف ${Pricing.formatSdg(remaining)} ليصير التوصيل مجانيًا.",
+                        12f, Design.GOLD_DEEP, bold = true
+                    )
+                )
+            }
+            summaryRow("الإجمالي عند الاستلام", Pricing.formatSdg(cart.total), bold = true, color = Design.GREEN_DEEP)
+            if (!cart.meetsMinOrder && !cart.isEmpty) {
+                card.addView(
+                    tv(
+                        "الحد الأدنى للطلب ${Pricing.formatSdg(store.minOrder)}، باقي ${Pricing.formatSdg(cart.missingForMinOrder)}.",
+                        13f, Design.RED, bold = true
+                    )
+                )
+            }
+            summaryBox.addView(card, fullWidth(card, topMarginDp = 12))
+            confirmButton.text = "تأكيد الطلب • ${Pricing.formatSdg(cart.total)}"
+            confirmButton.isEnabled = cart.meetsMinOrder
+            confirmButton.alpha = if (cart.meetsMinOrder) 1f else 0.45f
+        }
+
+        fun renderLines() {
+            linesBox.removeAllViews()
+            cart.lines.forEach { item ->
+                val card = cardBox()
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutDirection = View.LAYOUT_DIRECTION_RTL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val texts = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutDirection = View.LAYOUT_DIRECTION_RTL
+                }
+                texts.addView(tv(item.product.name, 15f, Design.INK, bold = true))
+                texts.addView(
+                    tv(
+                        "${Pricing.formatSdg(item.product.price)} × ${item.quantity} = ${Pricing.formatSdg(item.lineTotal)}",
+                        13f, Design.MUTED
+                    )
+                )
+                row.addView(
+                    texts,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                )
+                row.addView(qtyStepper(store, item.product.id) {
+                    if (cart.isEmpty) refresh() else {
+                        renderLines()
+                        renderSummary()
+                    }
+                })
+                card.addView(row)
+                linesBox.addView(card, fullWidth(card, topMarginDp = 10))
+            }
+        }
+
+        body.addView(sectionTitle("أصنافك من ${store.name}"))
+        body.addView(linesBox)
+        renderLines()
+        body.addView(summaryBox)
+
+        body.addView(sectionTitle("عنوان التوصيل"))
+        val defaultAddress = listOf(profile.area, profile.address)
+            .filter { it.isNotBlank() }.joinToString(" — ")
+        val addressInput = input("الحي، الشارع، أقرب علامة…", defaultAddress)
+        body.addView(addressInput, fullWidth(addressInput))
+        val phoneInput = input(
+            "رقم الهاتف للتواصل", profile.phone,
+            InputType.TYPE_CLASS_PHONE
+        )
+        body.addView(phoneInput, fullWidth(phoneInput, topMarginDp = 10))
+        val notesInput = input("ملاحظات (اختياري): بدون بصل، اتصل عند الوصول…", "", singleLine = false)
+        body.addView(notesInput, fullWidth(notesInput, topMarginDp = 10))
+        body.addView(spacer(8))
+        body.addView(
+            tv("الدفع نقدًا عند الاستلام، أو تحويل بنكي ينسّقه معك المندوب.", 13f, Design.MUTED)
+        )
+
+        confirmButton = btn("تأكيد الطلب • ${Pricing.formatSdg(cart.total)}") {
+            val address = addressInput.text.toString().trim()
+            val phone = phoneInput.text.toString().trim()
+            when {
+                !cart.meetsMinOrder -> toast("أكمل الحد الأدنى للطلب أولًا.")
+                address.isBlank() -> toast("اكتب عنوان التوصيل.")
+                phone.length < 9 -> toast("اكتب رقم هاتف صحيح للتواصل.")
+                else -> {
+                    val order = Order(
+                        id = newId("ORD"),
+                        type = store.type,
+                        title = store.name,
+                        lines = cart.toOrderLines(),
+                        subtotal = cart.subtotal,
+                        deliveryFee = cart.deliveryFee,
+                        total = cart.total,
+                        address = address,
+                        phone = phone,
+                        notes = notesInput.text.toString().trim(),
+                        createdAt = System.currentTimeMillis()
+                    )
+                    cart.clear()
+                    submitOrder(order)
+                }
+            }
+        }
+        body.addView(confirmButton, fullWidth(confirmButton, topMarginDp = 16))
+        renderSummary()
+
+        page.addView(scrollPage(body))
+        return page
+    }
+
+    /** يحفظ الطلب محليًا فورًا ويرسله لخادم قوقل إن كان العميل مسجلًا. */
+    private fun submitOrder(order: Order) {
+        orders.add(0, order)
+        local.saveOrders(orders)
+        when {
+            settings.isSignedIn -> {
+                toast("استلمنا طلبك، جارٍ إرساله إلى الخادم…")
+                runAsync({
+                    val serverId = FirebaseClient(settings).createOrder(order)
+                    order.serverId = serverId
+                    local.saveSettings(settings)
+                    local.saveOrders(orders)
+                    null
+                }) { error ->
+                    if (error == null) {
+                        toast("تم إرسال طلبك إلى الخادم بنجاح.")
+                    } else {
+                        toast("طلبك محفوظ على الجهاز، لكن تعذر إرساله للخادم: $error")
+                    }
+                }
+            }
+            settings.isConfigured ->
+                toast("استلمنا طلبك وحفظناه على الجهاز. سجّل الدخول من حسابي لمزامنته مع الخادم.")
+            else -> toast("استلمنا طلبك في الوضع التجريبي، وحفظناه على الجهاز.")
+        }
+        replaceRoot(Tab.ORDERS) { ordersScreen() }
+    }
+
+    // ---------- الخدمات السريعة ----------
+
+    private fun homeServicesScreen(): View {
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        page.addView(screenHeader("الخدمات المنزلية", "فنيين موثوقين من أهل الحي"))
+        val body = pageColumn()
+        val options = listOf(
+            Triple("سباكة", "تسريبات، مواسير، خزانات، حمامات", IconType.WRENCH),
+            Triple("كهرباء", "أعطال، تركيبات، مولدات وطاقة شمسية", IconType.SPARKLE),
+            Triple("تنظيف منازل", "تنظيف عميق أو دوري بالساعة", IconType.LEAF)
+        )
+        options.forEach { (title, subtitle, icon) ->
+            val card = cardBox()
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            row.addView(iconBadge(icon, Design.VIOLET_SOFT, Design.VIOLET, 56))
+            val texts = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
+                setPadding(dp(12), 0, 0, 0)
+            }
+            texts.addView(tv(title, 16f, Design.INK, bold = true))
+            texts.addView(tv(subtitle, 13f, Design.MUTED))
+            row.addView(
+                texts,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            card.addView(row)
+            Design.pressable(card)
+            val type = if (title == "تنظيف منازل") ServiceType.CLEANING else ServiceType.HOME_SERVICE
+            card.setOnClickListener { go { quickServiceScreen(type, title) } }
+            body.addView(card, fullWidth(card, topMarginDp = 10))
+        }
+        page.addView(scrollPage(body))
+        return page
+    }
+
+    /** رسم تقديري مبدئي للخدمات السريعة يؤكده المنسق قبل التنفيذ. */
+    private fun quickServiceFee(type: ServiceType): Long = when (type) {
+        ServiceType.PARCEL -> 3_000L
+        ServiceType.PHARMACY -> 2_000L
+        ServiceType.HOME_SERVICE -> 5_000L
+        ServiceType.CLEANING -> 15_000L
+        else -> 0L
+    }
+
+    private fun quickServiceScreen(type: ServiceType, specificTitle: String? = null): View {
+        val title = specificTitle ?: type.label
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val subtitle = when (type) {
+            ServiceType.PARCEL -> "نستلم الطرد ونوصله داخل العاصمة"
+            ServiceType.PHARMACY -> "اكتب الدواء أو ارفع وصفك، ونوصله لبابك"
+            ServiceType.CLEANING -> "فريق تنظيف موثوق بموعد يناسبك"
+            else -> "صف العطل وسيتواصل معك الفني"
+        }
+        page.addView(screenHeader(title, subtitle))
+        val body = pageColumn()
+
+        val fee = quickServiceFee(type)
+        val feeCard = cardBox(Design.GOLD_SOFT)
+        feeCard.addView(
+            tv(
+                "الرسم التقديري المبدئي ${Pricing.formatSdg(fee)}، ويؤكده المنسق معك هاتفيًا قبل التنفيذ حسب التفاصيل والمسافة.",
+                13f, Design.INK
+            )
+        )
+        body.addView(feeCard, fullWidth(feeCard))
+
+        body.addView(sectionTitle("تفاصيل الطلب"))
+        val descHint = when (type) {
+            ServiceType.PARCEL -> "شنو الطرد؟ ومن أين إلى أين؟"
+            ServiceType.PHARMACY -> "اسم الدواء والجرعة، أو صف ما تحتاجه…"
+            ServiceType.CLEANING -> "كم غرفة؟ وتنظيف عميق أم عادي؟"
+            else -> "صف العطل بالتفصيل…"
+        }
+        val descInput = input(descHint, "", singleLine = false)
+        body.addView(descInput, fullWidth(descInput))
+        val defaultAddress = listOf(profile.area, profile.address)
+            .filter { it.isNotBlank() }.joinToString(" — ")
+        val addressInput = input("العنوان بالتفصيل", defaultAddress)
+        body.addView(addressInput, fullWidth(addressInput, topMarginDp = 10))
+        val timeInput = input("الموعد المناسب (مثال: اليوم بعد المغرب)")
+        body.addView(timeInput, fullWidth(timeInput, topMarginDp = 10))
+        val phoneInput = input("رقم الهاتف", profile.phone, InputType.TYPE_CLASS_PHONE)
+        body.addView(phoneInput, fullWidth(phoneInput, topMarginDp = 10))
+
+        val confirmButton = btn("إرسال الطلب") {
+            val description = descInput.text.toString().trim()
+            val address = addressInput.text.toString().trim()
+            val phone = phoneInput.text.toString().trim()
+            when {
+                description.isBlank() -> toast("اكتب تفاصيل الطلب أولًا.")
+                address.isBlank() -> toast("اكتب العنوان.")
+                phone.length < 9 -> toast("اكتب رقم هاتف صحيح.")
+                else -> {
+                    val timeNote = timeInput.text.toString().trim()
+                    val order = Order(
+                        id = newId("SRV"),
+                        type = type,
+                        title = title,
+                        lines = listOf(OrderLine(description, 1, fee)),
+                        subtotal = fee,
+                        deliveryFee = 0L,
+                        total = fee,
+                        address = address,
+                        phone = phone,
+                        notes = if (timeNote.isBlank()) "" else "الموعد المناسب: $timeNote",
+                        createdAt = System.currentTimeMillis()
+                    )
+                    submitOrder(order)
+                }
+            }
+        }
+        body.addView(confirmButton, fullWidth(confirmButton, topMarginDp = 16))
+        page.addView(scrollPage(body))
+        return page
+    }
+
+    // ---------- ترحيل المدارس ----------
+
+    private fun schoolScreen(): View {
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            background = Design.headerBackground(this@MainActivity)
+            setPadding(dp(18), dp(20), dp(18), dp(22))
+        }
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        headerRow.addView(iconBadge(IconType.BUS, Design.GOLD, Design.GREEN_DEEP, 52, Design.GREEN_DEEP))
+        val headerTexts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(dp(12), 0, 0, 0)
+        }
+        headerTexts.addView(tv("ترحيل المدارس", 24f, Color.WHITE, bold = true))
+        headerTexts.addView(tv("أولادك يصلوا بأمان، وبالك مرتاح", 13f, Design.GOLD))
+        headerRow.addView(
+            headerTexts,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        header.addView(headerRow)
+        if (!settings.isConfigured) {
+            header.addView(spacer(10))
+            val badge = demoBadge()
+            header.addView(badge, fullWidth(badge))
+        }
+        page.addView(header)
+
+        val body = pageColumn()
+        body.addView(sectionTitle("حجز اشتراك جديد"))
+        val studentInput = input("اسم الطالب")
+        body.addView(studentInput, fullWidth(studentInput))
+        body.addView(spacer(10))
+        body.addView(tv("المدرسة", 13f, Design.MUTED, bold = true))
+        val schoolSpinner = spinner(Catalog.schools)
+        body.addView(schoolSpinner, fullWidth(schoolSpinner, topMarginDp = 4))
+        body.addView(spacer(10))
+        body.addView(tv("الحي", 13f, Design.MUTED, bold = true))
+        val areaIndex = Catalog.areas.indexOf(profile.area).coerceAtLeast(0)
+        val areaSpinner = spinner(Catalog.areas, areaIndex)
+        body.addView(areaSpinner, fullWidth(areaSpinner, topMarginDp = 4))
+        val pickupInput = input("نقطة الركوب (أقرب علامة للبيت)")
+        body.addView(pickupInput, fullWidth(pickupInput, topMarginDp = 10))
+
+        var plan = SchoolPlan.MONTHLY
+        var direction = TripDirection.BOTH
+        var days = 5
+        val priceText = tv("", 17f, Design.GREEN_DEEP, bold = true).apply {
+            gravity = Gravity.CENTER
+        }
+        fun updatePrice() {
+            val area = Catalog.areas[areaSpinner.selectedItemPosition]
+            val estimate = Pricing.schoolEstimate(
+                plan, direction, days, Catalog.distanceFactor(area)
+            )
+            priceText.text = "السعر التقديري: ${Pricing.formatSdg(estimate)} / ${plan.label}"
+        }
+        areaSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long
+            ) = updatePrice()
+
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
+        }
+
+        body.addView(spacer(12))
+        body.addView(tv("نوع الاشتراك", 13f, Design.MUTED, bold = true))
+        val planChips = chipGroup(listOf("شهري (خصم 10%)", "أسبوعي"), 0) { index ->
+            plan = if (index == 0) SchoolPlan.MONTHLY else SchoolPlan.WEEKLY
+            updatePrice()
+        }
+        body.addView(planChips, fullWidth(planChips, topMarginDp = 4))
+        body.addView(spacer(12))
+        body.addView(tv("الاتجاه", 13f, Design.MUTED, bold = true))
+        val directionChips = chipGroup(
+            listOf(TripDirection.BOTH.label, TripDirection.TO_SCHOOL.label, TripDirection.FROM_SCHOOL.label),
+            0
+        ) { index ->
+            direction = listOf(
+                TripDirection.BOTH, TripDirection.TO_SCHOOL, TripDirection.FROM_SCHOOL
+            )[index]
+            updatePrice()
+        }
+        body.addView(directionChips, fullWidth(directionChips, topMarginDp = 4))
+
+        body.addView(spacer(12))
+        val daysRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        daysRow.addView(
+            tv("أيام الدراسة في الأسبوع", 14f, Design.INK, bold = true),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        val daysLabel = tv("$days", 17f, Design.INK, bold = true).apply {
+            gravity = Gravity.CENTER
+            minWidth = dp(40)
+        }
+        fun daysButton(label: String, delta: Int): TextView =
+            tv(label, 20f, Design.GREEN, bold = true).apply {
+                gravity = Gravity.CENTER
+                background = Design.circle(Design.GREEN_SOFT, Design.LINE, 1, this@MainActivity)
+                layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+                Design.pressable(this)
+                setOnClickListener {
+                    days = (days + delta).coerceIn(1, 7)
+                    daysLabel.text = "$days"
+                    updatePrice()
+                }
+            }
+        daysRow.addView(daysButton("+", 1))
+        daysRow.addView(daysLabel)
+        daysRow.addView(daysButton("−", -1))
+        body.addView(daysRow)
+
+        val priceCard = cardBox(Design.GOLD_SOFT)
+        priceCard.addView(priceText)
+        priceCard.addView(
+            tv(
+                "سعر تقديري حسب الحي والأيام، ويؤكده منسق الترحيل معك قبل بدء الاشتراك.",
+                12f, Design.MUTED
+            ).apply { gravity = Gravity.CENTER }
+        )
+        body.addView(priceCard, fullWidth(priceCard, topMarginDp = 14))
+        updatePrice()
+
+        val phoneInput = input("رقم هاتف ولي الأمر", profile.phone, InputType.TYPE_CLASS_PHONE)
+        body.addView(phoneInput, fullWidth(phoneInput, topMarginDp = 12))
+        val notesInput = input("ملاحظات (اختياري)", "", singleLine = false)
+        body.addView(notesInput, fullWidth(notesInput, topMarginDp = 10))
+
+        val confirmButton = btn("تأكيد حجز الترحيل", Design.BtnStyle.ACCENT) {
+            val student = studentInput.text.toString().trim()
+            val pickup = pickupInput.text.toString().trim()
+            val phone = phoneInput.text.toString().trim()
+            when {
+                student.isBlank() -> toast("اكتب اسم الطالب.")
+                pickup.isBlank() -> toast("اكتب نقطة الركوب.")
+                phone.length < 9 -> toast("اكتب رقم هاتف صحيح.")
+                else -> {
+                    val area = Catalog.areas[areaSpinner.selectedItemPosition]
+                    val booking = SchoolBooking(
+                        id = newId("BUS"),
+                        studentName = student,
+                        school = Catalog.schools[schoolSpinner.selectedItemPosition],
+                        area = area,
+                        pickupPoint = pickup,
+                        plan = plan,
+                        direction = direction,
+                        daysPerWeek = days,
+                        price = Pricing.schoolEstimate(
+                            plan, direction, days, Catalog.distanceFactor(area)
+                        ),
+                        phone = phone,
+                        notes = notesInput.text.toString().trim(),
+                        createdAt = System.currentTimeMillis()
+                    )
+                    submitBooking(booking)
+                }
+            }
+        }
+        body.addView(confirmButton, fullWidth(confirmButton, topMarginDp = 16))
+
+        // حجوزاتي
+        if (bookings.isNotEmpty()) {
+            body.addView(sectionTitle("حجوزاتي", "تحديث من الخادم") { refreshBookingsFromServer() })
+            bookings.forEach { booking ->
+                body.addView(bookingCard(booking), fullWidth(bookingCard(booking), topMarginDp = 10))
+            }
+        }
+
+        page.addView(scrollPage(body))
+        return page
+    }
+
+    private fun bookingCard(booking: SchoolBooking): View {
+        val card = cardBox()
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        row.addView(iconBadge(IconType.BUS, Design.SKY_SOFT, Design.SKY, 50))
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(dp(12), 0, 0, 0)
+        }
+        texts.addView(tv(booking.studentName, 16f, Design.INK, bold = true))
+        texts.addView(tv(booking.school, 13f, Design.MUTED))
+        texts.addView(
+            tv(
+                "${booking.area} • ${booking.direction.label} • ${booking.daysPerWeek} أيام • ${booking.plan.label}",
+                12f, Design.MUTED
+            )
+        )
+        texts.addView(
+            tv(
+                "${Pricing.formatSdg(booking.price)} / ${booking.plan.label} • ${formatDate(booking.createdAt)}",
+                12f, Design.GREEN, bold = true
+            )
+        )
+        row.addView(
+            texts,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        val status = booking.statusLabel()
+        val (bg, fg) = when (status) {
+            "مؤكد" -> Design.GREEN_SOFT to Design.GREEN
+            "ملغي" -> Design.RED_SOFT to Design.RED
+            else -> Design.GOLD_SOFT to Design.GOLD_DEEP
+        }
+        row.addView(tv(status, 12f, fg, bold = true).apply {
+            background = Design.pill(this@MainActivity, bg)
+            setPadding(dp(12), dp(5), dp(12), dp(5))
+        })
+        card.addView(row)
+        if (!booking.cancelled) {
+            val cancel = btn("إلغاء الحجز", Design.BtnStyle.GHOST) {
+                confirm("إلغاء الحجز", "متأكد من إلغاء ترحيل ${booking.studentName}؟") {
+                    booking.cancelled = true
+                    local.saveBookings(bookings)
+                    if (settings.isSignedIn && booking.serverId.isNotBlank()) {
+                        runAsync({
+                            FirebaseClient(settings).updateBookingCancelled(booking.serverId)
+                            local.saveSettings(settings)
+                            null
+                        }) { error ->
+                            if (error != null) toast("أُلغي على الجهاز، وتعذر تحديث الخادم: $error")
+                        }
+                    }
+                    toast("تم إلغاء الحجز.")
+                    refresh()
+                }
+            }
+            card.addView(cancel, fullWidth(cancel, topMarginDp = 10))
+        }
+        return card
+    }
+
+    private fun submitBooking(booking: SchoolBooking) {
+        bookings.add(0, booking)
+        local.saveBookings(bookings)
+        when {
+            settings.isSignedIn -> {
+                toast("استلمنا حجز الترحيل، جارٍ إرساله إلى الخادم…")
+                runAsync({
+                    booking.serverId = FirebaseClient(settings).createBooking(booking)
+                    local.saveSettings(settings)
+                    local.saveBookings(bookings)
+                    null
+                }) { error ->
+                    if (error == null) toast("تم إرسال الحجز إلى الخادم بنجاح.")
+                    else toast("الحجز محفوظ على الجهاز، وتعذر إرساله للخادم: $error")
+                }
+            }
+            settings.isConfigured ->
+                toast("استلمنا الحجز وحفظناه على الجهاز. سجّل الدخول من حسابي لمزامنته.")
+            else -> toast("استلمنا حجز الترحيل في الوضع التجريبي.")
+        }
+        refresh()
+    }
+
+    private fun refreshBookingsFromServer() {
+        if (!settings.isSignedIn) {
+            toast("سجّل الدخول من حسابي أولًا لجلب حجوزات الخادم.")
+            return
+        }
+        toast("جارٍ جلب الحجوزات من الخادم…")
+        runAsync({
+            val serverBookings = FirebaseClient(settings).fetchBookings()
+            local.saveSettings(settings)
+            val serverIds = serverBookings.map { it.id }.toSet()
+            val localOnly = bookings.filter { it.id !in serverIds }
+            bookings = (serverBookings + localOnly)
+                .sortedByDescending { it.createdAt }.toMutableList()
+            local.saveBookings(bookings)
+            null
+        }) { error ->
+            if (error == null) {
+                toast("تم تحديث الحجوزات من الخادم.")
+                refresh()
+            } else {
+                toast(error)
+            }
+        }
+    }
+
+    // ---------- طلباتي ----------
+
+    private fun ordersScreen(): View {
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            background = Design.headerBackground(this@MainActivity)
+            setPadding(dp(18), dp(20), dp(18), dp(22))
+        }
+        header.addView(tv("طلباتي", 24f, Color.WHITE, bold = true))
+        header.addView(
+            tv(
+                when {
+                    settings.isSignedIn -> "طلباتك محفوظة على خادم قوقل وتتزامن مع جهازك"
+                    settings.isConfigured -> "سجّل الدخول من حسابي لمزامنة طلباتك مع الخادم"
+                    else -> "طلباتك محفوظة على هذا الجهاز"
+                },
+                13f, Design.GOLD
+            )
+        )
+        if (!settings.isConfigured) {
+            header.addView(spacer(10))
+            val badge = demoBadge()
+            header.addView(badge, fullWidth(badge))
+        }
+        page.addView(header)
+
+        val body = pageColumn()
+        if (settings.isSignedIn) {
+            val refreshButton = btn("تحديث الطلبات من الخادم", Design.BtnStyle.SOFT) {
+                refreshOrdersFromServer()
+            }
+            body.addView(refreshButton, fullWidth(refreshButton, topMarginDp = 4))
+        }
+        if (orders.isEmpty()) {
+            body.addView(spacer(28))
+            body.addView(iconBadge(IconType.RECEIPT, Design.SAND, Design.GOLD_DEEP, 84).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(84), dp(84)).apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                }
+            })
+            body.addView(spacer(12))
+            body.addView(tv("لسه ما عندك طلبات. أول طلب عليك، والباقي علينا.", 15f, Design.MUTED).apply {
+                gravity = Gravity.CENTER
+            })
+            val startButton = btn("اطلب مقاضيك الآن") {
+                go { storeListScreen(ServiceType.GROCERY) }
+            }
+            body.addView(startButton, fullWidth(startButton, topMarginDp = 16))
+        } else {
+            orders.forEach { order ->
+                body.addView(orderCard(order), fullWidth(orderCard(order), topMarginDp = 10))
+            }
+        }
+        page.addView(scrollPage(body))
+        return page
+    }
+
+    private fun orderIcon(type: ServiceType): Pair<IconType, Pair<Int, Int>> = when (type) {
+        ServiceType.GROCERY -> IconType.BASKET to (Design.GREEN_SOFT to Design.GREEN)
+        ServiceType.RESTAURANT -> IconType.CLOCHE to (Design.RED_SOFT to Design.RED)
+        ServiceType.PARCEL -> IconType.BOX to (Design.GOLD_SOFT to Design.GOLD_DEEP)
+        ServiceType.PHARMACY -> IconType.PHARMACY to (Design.GREEN_SOFT to Design.GREEN)
+        ServiceType.HOME_SERVICE -> IconType.WRENCH to (Design.VIOLET_SOFT to Design.VIOLET)
+        ServiceType.CLEANING -> IconType.LEAF to (Design.SKY_SOFT to Design.SKY)
+    }
+
+    private fun orderCard(order: Order): View {
+        val card = cardBox()
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val (icon, colors) = orderIcon(order.type)
+        row.addView(iconBadge(icon, colors.first, colors.second, 52))
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(dp(12), 0, 0, 0)
+        }
+        texts.addView(tv(order.title, 16f, Design.INK, bold = true))
+        texts.addView(tv("${order.type.label} • ${formatDate(order.createdAt)}", 12f, Design.MUTED))
+        texts.addView(
+            tv(Pricing.formatSdg(order.total), 14f, Design.GREEN, bold = true)
+        )
+        row.addView(
+            texts,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        row.addView(statusChip(order.effectiveStatus()))
+        card.addView(row)
+        Design.pressable(card)
+        card.setOnClickListener { go { orderDetailScreen(order) } }
+        return card
+    }
+
+    private fun orderDetailScreen(order: Order): View {
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        page.addView(screenHeader(order.title, "${order.type.label} • ${formatDate(order.createdAt)}"))
+        val body = pageColumn()
+        val status = order.effectiveStatus()
+
+        // خط التتبع الزمني
+        val timelineCard = cardBox()
+        timelineCard.addView(tv("تتبع الطلب", 16f, Design.GREEN_DEEP, bold = true))
+        if (status == OrderStatus.CANCELLED) {
+            timelineCard.addView(tv("هذا الطلب ملغي.", 14f, Design.RED, bold = true))
+        } else {
+            val steps = listOf(
+                OrderStatus.REVIEW, OrderStatus.PREPARING,
+                OrderStatus.ON_WAY, OrderStatus.DELIVERED
+            )
+            steps.forEachIndexed { index, step ->
+                val reached = status.ordinal >= step.ordinal
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutDirection = View.LAYOUT_DIRECTION_RTL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(6), 0, dp(6))
+                }
+                val dot = tv(if (reached) "✓" else "•", 14f, Color.WHITE, bold = true).apply {
+                    gravity = Gravity.CENTER
+                    background = Design.circle(
+                        if (reached) Design.GREEN else Design.LINE,
+                        if (reached) Design.GOLD else Color.TRANSPARENT,
+                        1, this@MainActivity
+                    )
+                    layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
+                }
+                row.addView(dot)
+                row.addView(
+                    tv(
+                        step.label, 14f,
+                        if (reached) Design.INK else Design.MUTED,
+                        bold = step == status
+                    ).apply { setPadding(dp(10), 0, 0, 0) }
+                )
+                timelineCard.addView(row)
+                if (index < steps.lastIndex) {
+                    timelineCard.addView(
+                        View(this).apply {
+                            setBackgroundColor(if (reached) Design.GREEN else Design.LINE)
+                            layoutParams = LinearLayout.LayoutParams(dp(3), dp(14)).apply {
+                                marginStart = dp(13)
+                            }
+                        }
+                    )
+                }
+            }
+        }
+        body.addView(timelineCard, fullWidth(timelineCard))
+
+        val linesCard = cardBox()
+        linesCard.addView(tv("تفاصيل الطلب", 16f, Design.GREEN_DEEP, bold = true))
+        order.lines.forEach { line ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
+                setPadding(0, dp(4), 0, dp(4))
+            }
+            row.addView(
+                tv("${line.name} × ${line.quantity}", 14f, Design.INK),
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            row.addView(tv(Pricing.formatSdg(line.lineTotal), 14f, Design.MUTED))
+            linesCard.addView(row)
+        }
+        if (order.deliveryFee > 0) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
+                setPadding(0, dp(4), 0, dp(4))
+            }
+            row.addView(
+                tv("رسوم التوصيل", 14f, Design.MUTED),
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            row.addView(tv(Pricing.formatSdg(order.deliveryFee), 14f, Design.MUTED))
+            linesCard.addView(row)
+        }
+        val totalRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(0, dp(6), 0, 0)
+        }
+        totalRow.addView(
+            tv("الإجمالي", 15f, Design.GREEN_DEEP, bold = true),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        totalRow.addView(tv(Pricing.formatSdg(order.total), 15f, Design.GREEN_DEEP, bold = true))
+        linesCard.addView(totalRow)
+        linesCard.addView(spacer(8))
+        linesCard.addView(tv("العنوان: ${order.address}", 13f, Design.MUTED))
+        linesCard.addView(tv("الهاتف: ${order.phone}", 13f, Design.MUTED))
+        if (order.notes.isNotBlank()) {
+            linesCard.addView(tv("ملاحظات: ${order.notes}", 13f, Design.MUTED))
+        }
+        linesCard.addView(
+            tv(
+                if (order.serverId.isNotBlank()) "محفوظ على خادم قوقل" else "محفوظ على الجهاز",
+                12f, Design.GOLD_DEEP, bold = true
+            )
+        )
+        body.addView(linesCard, fullWidth(linesCard, topMarginDp = 12))
+
+        if (order.canCancel()) {
+            val cancelButton = btn("إلغاء الطلب", Design.BtnStyle.DANGER) {
+                confirm("إلغاء الطلب", "متأكد من إلغاء طلبك من ${order.title}؟") {
+                    order.status = OrderStatus.CANCELLED
+                    local.saveOrders(orders)
+                    if (settings.isSignedIn && order.serverId.isNotBlank()) {
+                        runAsync({
+                            FirebaseClient(settings)
+                                .updateOrderStatus(order.serverId, OrderStatus.CANCELLED.name)
+                            local.saveSettings(settings)
+                            null
+                        }) { error ->
+                            if (error != null) toast("أُلغي على الجهاز، وتعذر تحديث الخادم: $error")
+                        }
+                    }
+                    toast("تم إلغاء الطلب.")
+                    refresh()
+                }
+            }
+            body.addView(cancelButton, fullWidth(cancelButton, topMarginDp = 16))
+        } else if (status != OrderStatus.CANCELLED && status != OrderStatus.DELIVERED) {
+            body.addView(spacer(10))
+            body.addView(
+                tv("بدأ تحضير طلبك، فلا يمكن إلغاؤه من التطبيق. للضرورة اتصل بنا.", 13f, Design.MUTED)
+                    .apply { gravity = Gravity.CENTER }
+            )
+        }
+
+        page.addView(scrollPage(body))
+        return page
+    }
+
+    private fun refreshOrdersFromServer() {
+        if (!settings.isSignedIn) {
+            toast("سجّل الدخول من حسابي أولًا.")
+            return
+        }
+        toast("جارٍ جلب الطلبات من الخادم…")
+        runAsync({
+            val serverOrders = FirebaseClient(settings).fetchOrders()
+            local.saveSettings(settings)
+            val serverIds = serverOrders.map { it.id }.toSet()
+            val localOnly = orders.filter { it.id !in serverIds }
+            orders = (serverOrders + localOnly)
+                .sortedByDescending { it.createdAt }.toMutableList()
+            local.saveOrders(orders)
+            null
+        }) { error ->
+            if (error == null) {
+                toast("تم تحديث الطلبات من الخادم.")
+                refresh()
+            } else {
+                toast(error)
+            }
+        }
+    }
+
+    // ---------- حسابي وإعدادات الخادم ----------
+
+    private fun accountScreen(): View {
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            background = Design.headerBackground(this@MainActivity)
+            setPadding(dp(18), dp(20), dp(18), dp(22))
+        }
+        header.addView(tv("حسابي", 24f, Color.WHITE, bold = true))
+        header.addView(
+            tv(
+                when {
+                    settings.isSignedIn -> "مسجل الدخول: ${settings.email}"
+                    settings.isConfigured -> "الخادم جاهز، سجّل الدخول لمزامنة طلباتك"
+                    else -> "بياناتك محفوظة على جهازك"
+                },
+                13f, Design.GOLD
+            )
+        )
+        if (!settings.isConfigured) {
+            header.addView(spacer(10))
+            val badge = demoBadge()
+            header.addView(badge, fullWidth(badge))
+        }
+        page.addView(header)
+
+        val body = pageColumn()
+
+        // الملف الشخصي
+        body.addView(sectionTitle("بياناتي"))
+        val profileCard = cardBox()
+        val nameInput = input("الاسم الكامل", profile.name)
+        profileCard.addView(nameInput, fullWidth(nameInput))
+        val phoneInput = input("رقم الهاتف", profile.phone, InputType.TYPE_CLASS_PHONE)
+        profileCard.addView(phoneInput, fullWidth(phoneInput, topMarginDp = 10))
+        profileCard.addView(spacer(10))
+        profileCard.addView(tv("الحي", 13f, Design.MUTED, bold = true))
+        val areaIndex = Catalog.areas.indexOf(profile.area).coerceAtLeast(0)
+        val areaSpinner = spinner(Catalog.areas, areaIndex)
+        profileCard.addView(areaSpinner, fullWidth(areaSpinner, topMarginDp = 4))
+        val addressInput = input("العنوان بالتفصيل", profile.address, singleLine = false)
+        profileCard.addView(addressInput, fullWidth(addressInput, topMarginDp = 10))
+        val saveProfileButton = btn("حفظ بياناتي") {
+            profile.name = nameInput.text.toString().trim()
+            profile.phone = phoneInput.text.toString().trim()
+            profile.area = Catalog.areas[areaSpinner.selectedItemPosition]
+            profile.address = addressInput.text.toString().trim()
+            local.saveProfile(profile)
+            toast("تم حفظ بياناتك، وستُملأ تلقائيًا في طلباتك الجاية.")
+        }
+        profileCard.addView(saveProfileButton, fullWidth(saveProfileButton, topMarginDp = 14))
+        body.addView(profileCard, fullWidth(profileCard))
+
+        // خادم قوقل Firebase
+        body.addView(sectionTitle("خادم قوقل Firebase"))
+        val serverCard = cardBox()
+        when {
+            settings.isSignedIn -> {
+                serverCard.addView(
+                    tv("متصل بالخادم ومسجل الدخول", 15f, Design.GREEN, bold = true)
+                )
+                serverCard.addView(
+                    tv(
+                        "طلباتك وحجوزاتك تُحفظ في Cloud Firestore على حسابك ${settings.email}، " +
+                            "وكل مستخدم يرى طلباته وحده.",
+                        13f, Design.MUTED
+                    )
+                )
+                val signOutButton = btn("تسجيل الخروج", Design.BtnStyle.GHOST) {
+                    FirebaseClient(settings).signOut()
+                    local.saveSettings(settings)
+                    toast("تم تسجيل الخروج. طلباتك على الجهاز باقية.")
+                    refresh()
+                }
+                serverCard.addView(signOutButton, fullWidth(signOutButton, topMarginDp = 12))
+            }
+            settings.isConfigured -> {
+                serverCard.addView(
+                    tv("الخادم مدمج وجاهز", 15f, Design.GREEN, bold = true)
+                )
+                serverCard.addView(
+                    tv(
+                        "أنشئ حسابًا أو سجّل الدخول بالبريد حتى تُحفظ طلباتك وحجوزاتك " +
+                            "على خادم قوقل وتظهر على أي جهاز.",
+                        13f, Design.MUTED
+                    )
+                )
+                val emailInput = input(
+                    "البريد الإلكتروني", settings.email,
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+                )
+                serverCard.addView(emailInput, fullWidth(emailInput, topMarginDp = 12))
+                val passwordInput = input(
+                    "كلمة المرور (6 أحرف على الأقل)", "",
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                )
+                serverCard.addView(passwordInput, fullWidth(passwordInput, topMarginDp = 10))
+                val authRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutDirection = View.LAYOUT_DIRECTION_RTL
+                }
+                val signInButton = btn("تسجيل الدخول") {
+                    authenticate(emailInput, passwordInput, signUp = false)
+                }
+                val signUpButton = btn("إنشاء حساب", Design.BtnStyle.ACCENT) {
+                    authenticate(emailInput, passwordInput, signUp = true)
+                }
+                authRow.addView(
+                    signInButton,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                )
+                val signUpParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                )
+                signUpParams.marginStart = dp(10)
+                authRow.addView(signUpButton, signUpParams)
+                serverCard.addView(authRow, fullWidth(authRow, topMarginDp = 12))
+            }
+            else -> {
+                serverCard.addView(tv("الوضع التجريبي المحلي", 15f, Design.GOLD_DEEP, bold = true))
+                serverCard.addView(
+                    tv(
+                        "ثوابت خادم Firebase لم تُعبَّأ بعد في ملف FirebaseConfig، لذا يعمل " +
+                            "التطبيق كاملًا على الجهاز: الطلبات والحجوزات تُحفظ محليًا. " +
+                            "بعد تعبئة الثوابت وبناء النسخة سيتصل بالخادم مباشرة دون أي إدخال من العميل.",
+                        13f, Design.MUTED
+                    )
+                )
+            }
+        }
+
+        // إعدادات متقدمة: تجاوز اختياري للثوابت المدمجة
+        val advancedBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            visibility = View.GONE
+        }
+        val advancedToggle = tv("إعدادات متقدمة للخادم", 13f, Design.GREEN, bold = true).apply {
+            setPadding(0, dp(14), 0, dp(6))
+            Design.pressable(this)
+            setOnClickListener {
+                advancedBox.visibility =
+                    if (advancedBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            }
+        }
+        serverCard.addView(advancedToggle)
+        advancedBox.addView(
+            tv(
+                "اترك الحقلين فارغين لاستعمال الثوابت المدمجة في التطبيق. " +
+                    "التجاوز هنا للتجربة أو نقل المشروع فقط.",
+                12f, Design.MUTED
+            )
+        )
+        val projectInput = input(
+            "Project ID (تجاوز اختياري)",
+            if (settings.projectId == FirebaseConfig.PROJECT_ID) "" else settings.projectId
+        )
+        advancedBox.addView(projectInput, fullWidth(projectInput, topMarginDp = 8))
+        val apiKeyInput = input(
+            "Web API Key (تجاوز اختياري)",
+            if (settings.apiKey == FirebaseConfig.WEB_API_KEY) "" else settings.apiKey
+        )
+        advancedBox.addView(apiKeyInput, fullWidth(apiKeyInput, topMarginDp = 8))
+        val saveServerButton = btn("حفظ إعدادات الخادم", Design.BtnStyle.SOFT) {
+            val project = projectInput.text.toString().trim()
+            val apiKey = apiKeyInput.text.toString().trim()
+            settings.projectId = project.ifBlank { FirebaseConfig.PROJECT_ID }
+            settings.apiKey = apiKey.ifBlank { FirebaseConfig.WEB_API_KEY }
+            // تغيير المشروع يبطل الجلسة الحالية.
+            FirebaseClient(settings).signOut()
+            local.saveSettings(settings)
+            toast(
+                if (settings.isConfigured) "تم حفظ إعدادات الخادم. سجّل الدخول الآن."
+                else "لا توجد إعدادات خادم، سيعمل التطبيق بالوضع التجريبي."
+            )
+            refresh()
+        }
+        advancedBox.addView(saveServerButton, fullWidth(saveServerButton, topMarginDp = 10))
+        serverCard.addView(advancedBox)
+        body.addView(serverCard, fullWidth(serverCard))
+
+        // حول التطبيق وحقوق الملكية
+        body.addView(sectionTitle("حول التطبيق"))
+        val aboutCard = cardBox()
+        val aboutRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        aboutRow.addView(iconBadge(IconType.BASKET, Design.GREEN_SOFT, Design.GREEN, 52))
+        val aboutTexts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(dp(12), 0, 0, 0)
+        }
+        aboutTexts.addView(tv("خدماتنا — تطبيق خدمات سوداني", 15f, Design.INK, bold = true))
+        aboutTexts.addView(tv("الإصدار 1.0.0", 12f, Design.MUTED))
+        aboutRow.addView(
+            aboutTexts,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        aboutCard.addView(aboutRow)
+        aboutCard.addView(spacer(10))
+        aboutCard.addView(
+            tv(
+                "© 2026 وقاص عباس جاويش التوم — جميع الحقوق محفوظة.\n" +
+                    "المالك: وقاص عباس جاويش التوم\n" +
+                    "البريد: wjaweesh@gmail.com\n" +
+                    "الهاتف: +966545237041",
+                13f, Design.MUTED
+            )
+        )
+        body.addView(aboutCard, fullWidth(aboutCard))
+
+        page.addView(scrollPage(body))
+        return page
+    }
+
+    private fun authenticate(emailInput: EditText, passwordInput: EditText, signUp: Boolean) {
+        val email = emailInput.text.toString().trim()
+        val password = passwordInput.text.toString()
+        when {
+            !email.contains("@") || !email.contains(".") ->
+                toast("اكتب بريدًا إلكترونيًا صحيحًا.")
+            password.length < 6 ->
+                toast("كلمة المرور 6 أحرف على الأقل.")
+            else -> {
+                toast(if (signUp) "جارٍ إنشاء حسابك على خادم قوقل…" else "جارٍ تسجيل الدخول…")
+                runAsync({
+                    val client = FirebaseClient(settings)
+                    if (signUp) client.signUp(email, password) else client.signIn(email, password)
+                    local.saveSettings(settings)
+                    null
+                }) { error ->
+                    if (error == null) {
+                        toast("أهلًا بيك، تم تسجيل الدخول وربط طلباتك بالخادم.")
+                        refresh()
+                    } else {
+                        toast(error)
+                    }
+                }
+            }
+        }
+    }
+}

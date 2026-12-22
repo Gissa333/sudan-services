@@ -1,0 +1,34 @@
+rules_version = '2';
+
+// قواعد أمان Cloud Firestore لتطبيق «خدماتنا»
+// © 2026 وقاص عباس جاويش التوم — جميع الحقوق محفوظة.
+//
+// الفكرة: كل مستخدم مسجل يقرأ ويكتب طلباته وحجوزاته وحده،
+// لأن كل مستند يحمل ownerId يساوي معرّف حسابه في Firebase Auth.
+// انسخ هذا الملف إلى Firebase Console ← Firestore Database ← Rules ← Publish.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // طلبات المقاضي والمطاعم والخدمات السريعة
+    match /orders/{orderId} {
+      allow create: if request.auth != null
+        && request.resource.data.ownerId == request.auth.uid;
+      allow read, update, delete: if request.auth != null
+        && resource.data.ownerId == request.auth.uid;
+    }
+
+    // حجوزات ترحيل المدارس
+    match /school_bookings/{bookingId} {
+      allow create: if request.auth != null
+        && request.resource.data.ownerId == request.auth.uid;
+      allow read, update, delete: if request.auth != null
+        && resource.data.ownerId == request.auth.uid;
+    }
+
+    // كل ما عدا ذلك مغلق تمامًا
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
