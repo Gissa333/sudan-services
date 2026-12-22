@@ -45,26 +45,6 @@ dependencies {
     testImplementation("org.json:json:20240303")
 }
 
-// نغمة الإشعار: الملف الثنائي notification_tone.wav لا يمر عبر موصل
-// GitHub النصي، لذا تُحفظ نسخته المشفرة Base64 في
-// notification_tone.wav.b64 وتُولَّد منه نسخة مطابقة بايتًا ببايت
-// في مجلد موارد مولّد داخل build قبل دمج الموارد، فيصل الملف
-// نفسه داخل APK بوصفه res/raw/notification_tone.wav.
-val notificationToneResDir =
-    layout.buildDirectory.dir("generated/notificationTone/res")
-val generateNotificationTone by tasks.registering {
-    val toneB64 = layout.projectDirectory.file("notification_tone.wav.b64")
-    inputs.file(toneB64)
-    outputs.dir(notificationToneResDir)
-    doLast {
-        val bytes = java.util.Base64.getMimeDecoder()
-            .decode(toneB64.asFile.readText())
-        val out = notificationToneResDir.get()
-            .file("raw/notification_tone.wav").asFile
-        out.parentFile.mkdirs()
-        out.writeBytes(bytes)
-    }
-}
 android {
     sourceSets {
         getByName("main") {
@@ -72,6 +52,3 @@ android {
         }
     }
 }
-tasks.matching {
-    it.name.endsWith("Resources") || it.name == "preBuild"
-}.configureEach { dependsOn(generateNotificationTone) }
