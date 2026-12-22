@@ -58,6 +58,9 @@ class FirestoreJsonTest {
         )
         val fields = FirestoreJson.orderToFields(order, "uid-1")
         assertEquals("uid-1", fields["ownerId"])
+        // الحالة تُكتب بقيمتها الموحدة على الخادم.
+        assertEquals("preparing", fields["status"])
+        assertEquals("2 × صحن فول مخصوص — 5000", fields["itemsText"])
         val decodedFields = FirestoreJson.decodeFields(FirestoreJson.encodeFields(fields))
         val restored = FirestoreJson.orderFromFields(decodedFields, "server-doc-9")
         assertEquals(order.id, restored.id)

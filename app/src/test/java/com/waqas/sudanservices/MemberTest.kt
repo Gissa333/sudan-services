@@ -70,6 +70,7 @@ class MemberTest {
         val fields = FirestoreJson.memberToFields(member)
         assertEquals("active", fields["status"])
         assertEquals("member", fields["role"])
+        assertEquals("customer", fields["accountType"])
         val decoded = FirestoreJson.decodeFields(FirestoreJson.encodeFields(fields))
         val restored = FirestoreJson.memberFromFields(decoded, "uid-5")
         assertEquals("uid-5", restored.uid)
@@ -104,6 +105,8 @@ class MemberTest {
         assertFalse(patch.containsKey("status"))
         assertFalse(patch.containsKey("role"))
         assertFalse(patch.containsKey("email"))
+        // المزامنة من تطبيق العميل تثبّت نوع الحساب customer.
+        assertEquals("customer", patch["accountType"])
         // الفارغ لا يمسح بيانات محفوظة.
         assertFalse(patch.containsKey("phone"))
         assertEquals("وقاص", patch["name"])

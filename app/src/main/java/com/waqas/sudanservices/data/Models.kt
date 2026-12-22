@@ -9,20 +9,47 @@ enum class ServiceType(val label: String) {
     PARCEL("توصيل طرد"),
     PHARMACY("صيدلية"),
     HOME_SERVICE("صيانة منزلية"),
-    CLEANING("تنظيف")
+    CLEANING("تنظيف"),
+    OTHER("خدمة أخرى")
 }
 
-/** حالة الطلب كما تظهر للعميل. */
-enum class OrderStatus(val label: String) {
-    REVIEW("قيد المراجعة"),
-    PREPARING("قيد التحضير"),
-    ON_WAY("في الطريق"),
-    DELIVERED("تم التوصيل"),
-    CANCELLED("ملغي");
+/**
+ * حالة الطلب الموحدة بين تطبيقات العميل ومقدم الخدمة والتوصيل.
+ * القيم المكتوبة على الخادم هي [serverValue] فقط؛ الحالات القديمة
+ * (REVIEW/PREPARING/ON_WAY/DELIVERED/CANCELLED من v1.1.0 وما قبلها)
+ * تُحوَّل عند القراءة إلى ما يقابلها حتى تبقى الطلبات القديمة
+ * والتجريبية مقروءة ومعروضة.
+ */
+enum class OrderStatus(val serverValue: String, val label: String) {
+    PENDING("pending", "بانتظار قبول المقدم"),
+    ACCEPTED("accepted", "قبله المقدم"),
+    PREPARING("preparing", "قيد التحضير"),
+    READY("ready", "جاهز للاستلام"),
+    PICKED_UP("picked_up", "استلمه المندوب"),
+    ON_THE_WAY("on_the_way", "في الطريق"),
+    DELIVERED("delivered", "تم التسليم"),
+    CANCELLED("cancelled", "ملغي");
+
+    /** ترتيب المرحلة في خط التتبع؛ الملغي خارج الخط. */
+    val stageIndex: Int get() = if (this == CANCELLED) -1 else ordinal
 
     companion object {
-        fun fromName(name: String?): OrderStatus =
-            values().firstOrNull { it.name == name } ?: REVIEW
+        /** يحوّل أي قيمة خادم (جديدة أو قديمة) إلى الحالة الموحدة. */
+        fun fromServer(value: String?): OrderStatus =
+            when (value?.trim()?.lowercase()) {
+                "pending", "review" -> PENDING
+                "accepted" -> ACCEPTED
+                "preparing" -> PREPARING
+                "ready" -> READY
+                "picked_up", "pickedup" -> PICKED_UP
+                "on_the_way", "on_way", "onway" -> ON_THE_WAY
+                "delivered" -> DELIVERED
+                "cancelled", "canceled" -> CANCELLED
+                else -> PENDING
+            }
+
+        /** توافق مع الحفظ المحلي القديم الذي خزّن اسم الحالة. */
+        fun fromName(name: String?): OrderStatus = fromServer(name)
     }
 }
 
@@ -45,8 +72,13 @@ data class Store(
     val deliveryFee: Long,
     val minOrder: Long,
     val tagline: String,
-    val products: List<Product>
-)
+    val products: List<Product>,
+    /** مقدم خدمة حقيقي من الخادم إن كان المتجر واجهته؛ null للتجريبي. */
+    val provider: Provider? = null
+) {
+    val isRealProvider: Boolean get() = provider != null
+    val isOpen: Boolean get() = provider?.open ?: true
+}
 
 data class CartItem(val product: Product, var quantity: Int) {
     val lineTotal: Long get() = product.price * quantity
@@ -57,6 +89,12 @@ data class OrderLine(val name: String, val quantity: Int, val unitPrice: Long) {
     val lineTotal: Long get() = unitPrice * quantity
 }
 
+/**
+ * طلب واحد بالنموذج الموحد بين التطبيقات الثلاثة. الحقول الأولى
+ * (type/title/lines/address/phone/notes) للعرض والتوافق مع الطلبات
+ * القديمة والتجريبية، وبقية الحقول هي نموذج الخادم حرفيًا:
+ * الأزمنة millis، الأسعار Long، الإحداثيات Double.
+ */
 data class Order(
     val id: String,
     val type: ServiceType,
@@ -69,27 +107,161 @@ data class Order(
     val phone: String,
     val notes: String,
     val createdAt: Long,
-    var status: OrderStatus = OrderStatus.REVIEW,
-    var serverId: String = ""
+    var status: OrderStatus = OrderStatus.PENDING,
+    var serverId: String = "",
+    // بيانات العميل وموقعه
+    val customerName: String = "",
+    val customerDistrict: String = "",
+    val customerLat: Double = 0.0,
+    val customerLng: Double = 0.0,
+    // بيانات مقدم الخدمة وموقعه (فارغة في الطلبات التجريبية/السريعة)
+    val providerId: String = "",
+    val providerName: String = "",
+    val providerType: String = "",
+    val providerDistrict: String = "",
+    val providerAddress: String = "",
+    val providerPhone: String = "",
+    val providerLat: Double = 0.0,
+    val providerLng: Double = 0.0,
+    val itemsText: String = "",
+    var updatedAt: Long = 0L,
+    // طوابع مراحل التنفيذ والتوصيل
+    var acceptedAt: Long = 0L,
+    var preparingAt: Long = 0L,
+    var readyAt: Long = 0L,
+    var pickedUpAt: Long = 0L,
+    var onTheWayAt: Long = 0L,
+    var deliveredAt: Long = 0L,
+    var cancelledAt: Long = 0L,
+    var cancelReason: String = "",
+    // بيانات المندوب وموقعه الحي كما يكتبها تطبيق التوصيل في الطلب
+    var courierId: String = "",
+    var courierName: String = "",
+    var courierPhone: String = "",
+    var courierLat: Double = 0.0,
+    var courierLng: Double = 0.0,
+    var courierUpdatedAt: Long = 0L,
+    var courierArrivedAt: Long = 0L
 ) {
+    /** طلب من مقدم خدمة حقيقي على الخادم، لا من البيانات التجريبية. */
+    val isRealProviderOrder: Boolean get() = providerId.isNotBlank()
+
+    val hasCustomerLocation: Boolean
+        get() = GeoPoint(customerLat, customerLng).isValid
+    val hasProviderLocation: Boolean
+        get() = GeoPoint(providerLat, providerLng).isValid
+    val hasCourier: Boolean
+        get() = courierId.isNotBlank() || courierName.isNotBlank()
+    val hasCourierLocation: Boolean
+        get() = GeoPoint(courierLat, courierLng).isValid
+
     /**
-     * الحالة الفعلية المعروضة. في الوضع التجريبي تتقدم الحالة مع مرور
-     * الوقت حتى يرى العميل دورة الطلب كاملة؛ الإلغاء والتوصيل نهائيان.
+     * الحالة الفعلية المعروضة. طلبات الخادم والمقدمين الحقيقيين
+     * حالتها كما هي على الخادم؛ أما الطلب التجريبي المحلي وحده
+     * فيتقدم مع مرور الوقت حتى يرى العميل دورة الطلب كاملة.
+     * الإلغاء والتسليم نهائيان.
      */
     fun effectiveStatus(now: Long = System.currentTimeMillis()): OrderStatus {
         if (status == OrderStatus.CANCELLED || status == OrderStatus.DELIVERED) return status
+        if (isRealProviderOrder || serverId.isNotBlank()) return status
         val elapsedMinutes = (now - createdAt) / 60_000L
         val byTime = when {
-            elapsedMinutes < 2 -> OrderStatus.REVIEW
+            elapsedMinutes < 2 -> OrderStatus.PENDING
             elapsedMinutes < 10 -> OrderStatus.PREPARING
-            elapsedMinutes < 25 -> OrderStatus.ON_WAY
+            elapsedMinutes < 25 -> OrderStatus.ON_THE_WAY
             else -> OrderStatus.DELIVERED
         }
-        return if (byTime.ordinal > status.ordinal) byTime else status
+        return if (byTime.stageIndex > status.stageIndex) byTime else status
     }
 
+    /** الإلغاء من العميل مسموح في مرحلة الانتظار (pending) فقط. */
     fun canCancel(now: Long = System.currentTimeMillis()): Boolean =
-        effectiveStatus(now) == OrderStatus.REVIEW
+        effectiveStatus(now) == OrderStatus.PENDING
+}
+
+/** مرحلة واحدة في خط تتبع الطلب كما تُعرض للعميل. */
+data class TrackingStage(
+    val status: OrderStatus,
+    val label: String,
+    val reached: Boolean,
+    val current: Boolean,
+    /** وقت بلوغ المرحلة millis، أو صفر إن لم يُسجَّل. */
+    val atMillis: Long
+)
+
+/** منطق نقي لمراحل التتبع وملخص الأصناف، قابل للاختبار. */
+object OrderLogic {
+
+    /** مراحل التتبع السبع بأسمائها العربية وترتيبها. */
+    val stageLabels: List<Pair<OrderStatus, String>> = listOf(
+        OrderStatus.PENDING to "استلام الطلب",
+        OrderStatus.ACCEPTED to "قبول المقدم",
+        OrderStatus.PREPARING to "التحضير",
+        OrderStatus.READY to "جاهز",
+        OrderStatus.PICKED_UP to "استلام المندوب",
+        OrderStatus.ON_THE_WAY to "في الطريق",
+        OrderStatus.DELIVERED to "تم التسليم"
+    )
+
+    private fun stageTime(order: Order, status: OrderStatus): Long = when (status) {
+        OrderStatus.PENDING -> order.createdAt
+        OrderStatus.ACCEPTED -> order.acceptedAt
+        OrderStatus.PREPARING -> order.preparingAt
+        OrderStatus.READY -> order.readyAt
+        OrderStatus.PICKED_UP -> order.pickedUpAt
+        OrderStatus.ON_THE_WAY -> order.onTheWayAt
+        OrderStatus.DELIVERED -> order.deliveredAt
+        OrderStatus.CANCELLED -> order.cancelledAt
+    }
+
+    /**
+     * خط المراحل لطلب: المرحلة الحالية وما قبلها مُبلَّغة، بأوقاتها
+     * إن سجّلها المقدم أو المندوب. الطلب الملغي لا خط له.
+     */
+    fun trackingStages(
+        order: Order,
+        now: Long = System.currentTimeMillis()
+    ): List<TrackingStage> {
+        val current = order.effectiveStatus(now)
+        if (current == OrderStatus.CANCELLED) return emptyList()
+        return stageLabels.map { (status, label) ->
+            TrackingStage(
+                status = status,
+                label = label,
+                reached = status.stageIndex <= current.stageIndex,
+                current = status == current,
+                atMillis = stageTime(order, status)
+            )
+        }
+    }
+
+    /**
+     * ملخص الأصناف نصيًا كما يُكتب في itemsText ويقرأه المقدم
+     * والمندوب: سطر لكل صنف «الكمية × الاسم — مجموع السطر».
+     */
+    fun itemsText(lines: List<OrderLine>): String =
+        lines.joinToString("\n") { "${it.quantity} × ${it.name} — ${it.lineTotal}" }
+
+    /** يفك itemsText إلى أسطر عند غياب lines في طلبات المقدمين. */
+    fun parseItemsText(text: String): List<OrderLine> =
+        text.lines().mapNotNull { raw ->
+            val line = raw.trim()
+            if (line.isBlank()) return@mapNotNull null
+            val match = ITEM_LINE.matchEntire(line)
+            if (match == null) {
+                OrderLine(line, 1, 0L)
+            } else {
+                val quantity = match.groupValues[1].toIntOrNull()?.coerceAtLeast(1) ?: 1
+                val lineTotal = match.groupValues[3].toLongOrNull() ?: 0L
+                OrderLine(
+                    name = match.groupValues[2].trim(),
+                    quantity = quantity,
+                    unitPrice = if (quantity > 0) lineTotal / quantity else lineTotal
+                )
+            }
+        }
+
+    private val ITEM_LINE = Regex("""(\d+)\s*×\s*(.+?)\s*—\s*(\d+)""")
 }
 
 enum class SchoolPlan(val label: String) {
@@ -131,8 +303,13 @@ data class Profile(
     var name: String = "",
     var phone: String = "",
     var area: String = "",
-    var address: String = ""
-)
+    var address: String = "",
+    /** موقع العميل الملتقط من الجهاز أو المدخل يدويًا؛ صفر يعني غير معروف. */
+    var latitude: Double = 0.0,
+    var longitude: Double = 0.0
+) {
+    val hasLocation: Boolean get() = GeoPoint(latitude, longitude).isValid
+}
 
 /**
  * جلسة حساب العميل فقط. إعدادات الخادم خاصة ومدمجة داخليًا في

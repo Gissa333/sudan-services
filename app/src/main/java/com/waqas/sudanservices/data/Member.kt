@@ -27,12 +27,17 @@ data class Member(
     val district: String = "",
     val status: MemberStatus = MemberStatus.ACTIVE,
     val role: String = ROLE_MEMBER,
+    /** نوع الحساب في المنظومة الثلاثية: customer/provider/courier. */
+    val accountType: String = ACCOUNT_CUSTOMER,
     val createdAt: Long = 0L,
     val lastLoginAt: Long = 0L
 ) {
     companion object {
         const val ROLE_MEMBER = "member"
         const val ROLE_ADMIN = "admin"
+        const val ACCOUNT_CUSTOMER = "customer"
+        const val ACCOUNT_PROVIDER = "provider"
+        const val ACCOUNT_COURIER = "courier"
     }
 }
 

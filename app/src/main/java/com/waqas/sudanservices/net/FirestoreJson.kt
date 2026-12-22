@@ -4,7 +4,11 @@ import com.waqas.sudanservices.data.Member
 import com.waqas.sudanservices.data.MemberStatus
 import com.waqas.sudanservices.data.Order
 import com.waqas.sudanservices.data.OrderLine
+import com.waqas.sudanservices.data.OrderLogic
 import com.waqas.sudanservices.data.OrderStatus
+import com.waqas.sudanservices.data.Provider
+import com.waqas.sudanservices.data.ProviderProduct
+import com.waqas.sudanservices.data.ProviderType
 import com.waqas.sudanservices.data.SchoolBooking
 import com.waqas.sudanservices.data.SchoolPlan
 import com.waqas.sudanservices.data.ServiceType
@@ -18,6 +22,9 @@ import org.json.JSONObject
  * ترميز وفك ترميز مستندات Cloud Firestore بصيغة REST الرسمية:
  * كل قيمة تُغلّف بنوعها مثل {"stringValue": "..."} و{"integerValue": "5"}.
  * منطق نقي قابل للاختبار دون شبكة.
+ *
+ * نموذج البيانات موحد بين تطبيقات العميل ومقدم الخدمة والتوصيل:
+ * الأزمنة millis Long، الأسعار Long، الإحداثيات Double.
  */
 object FirestoreJson {
 
@@ -87,29 +94,86 @@ object FirestoreJson {
     fun documentBody(fields: Map<String, Any?>): JSONObject =
         JSONObject().put("fields", encodeFields(fields))
 
-    // ---------- الطلبات ----------
+    private fun Map<String, Any?>.str(key: String): String =
+        this[key]?.toString() ?: ""
 
+    private fun Map<String, Any?>.long(key: String): Long =
+        (this[key] as? Number)?.toLong() ?: 0L
+
+    private fun Map<String, Any?>.double(key: String): Double =
+        (this[key] as? Number)?.toDouble() ?: 0.0
+
+    private fun Map<String, Any?>.bool(key: String, default: Boolean = false): Boolean =
+        this[key] as? Boolean ?: default
+
+    // ---------- الطلبات بالنموذج الموحد ----------
+
+    /**
+     * حقول طلب كاملة: نموذج الخادم الموحد حرفيًا (بيانات العميل
+     * والمقدم والمندوب والمراحل) زائد حقول توافق قديمة
+     * (localId/type/title/lines/address/phone/notes) حتى تبقى
+     * الطلبات مقروءة في النسخ الأقدم. الحالة تُكتب بقيمتها
+     * الموحدة مثل "pending" لا باسمها القديم.
+     */
     fun orderToFields(order: Order, ownerId: String): Map<String, Any?> = linkedMapOf(
         "ownerId" to ownerId,
+        "customerName" to order.customerName,
+        "customerPhone" to order.phone,
+        "customerDistrict" to order.customerDistrict,
+        "customerAddress" to order.address,
+        "customerLat" to order.customerLat,
+        "customerLng" to order.customerLng,
+        "providerId" to order.providerId,
+        "providerName" to order.providerName.ifBlank { order.title },
+        "providerType" to order.providerType,
+        "providerDistrict" to order.providerDistrict,
+        "providerAddress" to order.providerAddress,
+        "providerPhone" to order.providerPhone,
+        "providerLat" to order.providerLat,
+        "providerLng" to order.providerLng,
+        "itemsText" to order.itemsText.ifBlank { OrderLogic.itemsText(order.lines) },
+        "subtotal" to order.subtotal,
+        "deliveryFee" to order.deliveryFee,
+        "total" to order.total,
+        "status" to order.status.serverValue,
+        "createdAt" to order.createdAt,
+        "updatedAt" to if (order.updatedAt > 0L) order.updatedAt else order.createdAt,
+        "acceptedAt" to order.acceptedAt,
+        "preparingAt" to order.preparingAt,
+        "readyAt" to order.readyAt,
+        "pickedUpAt" to order.pickedUpAt,
+        "onTheWayAt" to order.onTheWayAt,
+        "deliveredAt" to order.deliveredAt,
+        "cancelledAt" to order.cancelledAt,
+        "cancelReason" to order.cancelReason,
+        "courierId" to order.courierId,
+        "courierName" to order.courierName,
+        "courierPhone" to order.courierPhone,
+        "courierLat" to order.courierLat,
+        "courierLng" to order.courierLng,
+        "courierUpdatedAt" to order.courierUpdatedAt,
+        "courierArrivedAt" to order.courierArrivedAt,
+        // توافق مع طلبات v1.1.0 والتجريبية
         "localId" to order.id,
         "type" to order.type.name,
         "title" to order.title,
         "lines" to order.lines.map {
             mapOf("name" to it.name, "quantity" to it.quantity, "unitPrice" to it.unitPrice)
         },
-        "subtotal" to order.subtotal,
-        "deliveryFee" to order.deliveryFee,
-        "total" to order.total,
         "address" to order.address,
         "phone" to order.phone,
-        "notes" to order.notes,
-        "createdAt" to order.createdAt,
-        "status" to order.status.name
+        "notes" to order.notes
     )
 
+    /**
+     * يفك طلبًا من الخادم بكل حقوله الجديدة، ويحوّل الحالات
+     * القديمة (REVIEW/PREPARING/ON_WAY/DELIVERED/CANCELLED) إلى
+     * الموحدة، ويستكمل العرض من الحقول القديمة أو itemsText
+     * عند غياب lines.
+     */
     fun orderFromFields(fields: Map<String, Any?>, serverId: String): Order {
         val rawLines = fields["lines"] as? List<*> ?: emptyList<Any?>()
-        val lines = rawLines.mapNotNull { entry ->
+        var lines = rawLines.mapNotNull { entry ->
             val map = entry as? Map<*, *> ?: return@mapNotNull null
             OrderLine(
                 name = map["name"]?.toString() ?: "",
@@ -117,23 +181,110 @@ object FirestoreJson {
                 unitPrice = (map["unitPrice"] as? Number)?.toLong() ?: 0L
             )
         }
+        val itemsText = fields.str("itemsText")
+        if (lines.isEmpty() && itemsText.isNotBlank()) {
+            lines = OrderLogic.parseItemsText(itemsText)
+        }
+        val providerType = fields.str("providerType")
+        val type = ServiceType.values().firstOrNull { it.name == fields.str("type") }
+            ?: if (providerType.isNotBlank()) {
+                ProviderType.fromServer(providerType).serviceType
+            } else {
+                ServiceType.GROCERY
+            }
         return Order(
-            id = fields["localId"]?.toString()?.ifBlank { serverId } ?: serverId,
-            type = ServiceType.values().firstOrNull { it.name == fields["type"]?.toString() }
-                ?: ServiceType.GROCERY,
-            title = fields["title"]?.toString() ?: "",
+            id = fields.str("localId").ifBlank { serverId },
+            type = type,
+            title = fields.str("title").ifBlank { fields.str("providerName") },
             lines = lines,
-            subtotal = (fields["subtotal"] as? Number)?.toLong() ?: 0L,
-            deliveryFee = (fields["deliveryFee"] as? Number)?.toLong() ?: 0L,
-            total = (fields["total"] as? Number)?.toLong() ?: 0L,
-            address = fields["address"]?.toString() ?: "",
-            phone = fields["phone"]?.toString() ?: "",
-            notes = fields["notes"]?.toString() ?: "",
-            createdAt = (fields["createdAt"] as? Number)?.toLong() ?: 0L,
-            status = OrderStatus.fromName(fields["status"]?.toString()),
-            serverId = serverId
+            subtotal = fields.long("subtotal"),
+            deliveryFee = fields.long("deliveryFee"),
+            total = fields.long("total"),
+            address = fields.str("customerAddress").ifBlank { fields.str("address") },
+            phone = fields.str("customerPhone").ifBlank { fields.str("phone") },
+            notes = fields.str("notes"),
+            createdAt = fields.long("createdAt"),
+            status = OrderStatus.fromServer(fields.str("status")),
+            serverId = serverId,
+            customerName = fields.str("customerName"),
+            customerDistrict = fields.str("customerDistrict"),
+            customerLat = fields.double("customerLat"),
+            customerLng = fields.double("customerLng"),
+            providerId = fields.str("providerId"),
+            providerName = fields.str("providerName"),
+            providerType = providerType,
+            providerDistrict = fields.str("providerDistrict"),
+            providerAddress = fields.str("providerAddress"),
+            providerPhone = fields.str("providerPhone"),
+            providerLat = fields.double("providerLat"),
+            providerLng = fields.double("providerLng"),
+            itemsText = itemsText,
+            updatedAt = fields.long("updatedAt"),
+            acceptedAt = fields.long("acceptedAt"),
+            preparingAt = fields.long("preparingAt"),
+            readyAt = fields.long("readyAt"),
+            pickedUpAt = fields.long("pickedUpAt"),
+            onTheWayAt = fields.long("onTheWayAt"),
+            deliveredAt = fields.long("deliveredAt"),
+            cancelledAt = fields.long("cancelledAt"),
+            cancelReason = fields.str("cancelReason"),
+            courierId = fields.str("courierId"),
+            courierName = fields.str("courierName"),
+            courierPhone = fields.str("courierPhone"),
+            courierLat = fields.double("courierLat"),
+            courierLng = fields.double("courierLng"),
+            courierUpdatedAt = fields.long("courierUpdatedAt"),
+            courierArrivedAt = fields.long("courierArrivedAt")
         )
     }
+
+    /**
+     * الحقول الوحيدة التي يكتبها العميل عند إلغاء طلبه في مرحلة
+     * الانتظار، كما تسمح قواعد الأمان حرفيًا.
+     */
+    fun orderCancelPatch(now: Long, reason: String): Map<String, Any?> = linkedMapOf(
+        "status" to OrderStatus.CANCELLED.serverValue,
+        "cancelledAt" to now,
+        "cancelReason" to reason,
+        "updatedAt" to now
+    )
+
+    // ---------- مقدمو الخدمة وأصنافهم ----------
+
+    /** يفك مستند providers/{providerUid} كما أضافه المقدم. */
+    fun providerFromFields(fields: Map<String, Any?>, id: String): Provider = Provider(
+        id = id,
+        ownerId = fields.str("ownerId").ifBlank { id },
+        name = fields.str("name"),
+        type = ProviderType.fromServer(fields.str("type")),
+        description = fields.str("description"),
+        district = fields.str("district"),
+        address = fields.str("address"),
+        phone = fields.str("phone"),
+        deliveryFee = fields.long("deliveryFee"),
+        minOrder = fields.long("minOrder"),
+        open = fields.bool("open", default = true),
+        lat = fields.double("lat"),
+        lng = fields.double("lng"),
+        createdAt = fields.long("createdAt"),
+        updatedAt = fields.long("updatedAt")
+    )
+
+    /** يفك مستند products/{autoId} من أصناف مقدم خدمة. */
+    fun productFromFields(fields: Map<String, Any?>, id: String): ProviderProduct =
+        ProviderProduct(
+            id = id,
+            providerId = fields.str("providerId"),
+            providerName = fields.str("providerName"),
+            providerType = fields.str("providerType"),
+            category = fields.str("category"),
+            name = fields.str("name"),
+            description = fields.str("description"),
+            price = fields.long("price"),
+            available = fields.bool("available", default = true),
+            createdAt = fields.long("createdAt"),
+            updatedAt = fields.long("updatedAt")
+        )
 
     // ---------- حجوزات ترحيل المدارس ----------
 
@@ -157,32 +308,32 @@ object FirestoreJson {
 
     fun bookingFromFields(fields: Map<String, Any?>, serverId: String): SchoolBooking =
         SchoolBooking(
-            id = fields["localId"]?.toString()?.ifBlank { serverId } ?: serverId,
-            studentName = fields["studentName"]?.toString() ?: "",
-            school = fields["school"]?.toString() ?: "",
-            area = fields["area"]?.toString() ?: "",
-            pickupPoint = fields["pickupPoint"]?.toString() ?: "",
-            plan = SchoolPlan.values().firstOrNull { it.name == fields["plan"]?.toString() }
+            id = fields.str("localId").ifBlank { serverId },
+            studentName = fields.str("studentName"),
+            school = fields.str("school"),
+            area = fields.str("area"),
+            pickupPoint = fields.str("pickupPoint"),
+            plan = SchoolPlan.values().firstOrNull { it.name == fields.str("plan") }
                 ?: SchoolPlan.MONTHLY,
             direction = TripDirection.values()
-                .firstOrNull { it.name == fields["direction"]?.toString() }
+                .firstOrNull { it.name == fields.str("direction") }
                 ?: TripDirection.BOTH,
             daysPerWeek = (fields["daysPerWeek"] as? Number)?.toInt() ?: 5,
-            price = (fields["price"] as? Number)?.toLong() ?: 0L,
-            phone = fields["phone"]?.toString() ?: "",
-            notes = fields["notes"]?.toString() ?: "",
-            createdAt = (fields["createdAt"] as? Number)?.toLong() ?: 0L,
-            confirmed = fields["confirmed"] as? Boolean ?: false,
-            cancelled = fields["cancelled"] as? Boolean ?: false,
+            price = fields.long("price"),
+            phone = fields.str("phone"),
+            notes = fields.str("notes"),
+            createdAt = fields.long("createdAt"),
+            confirmed = fields.bool("confirmed"),
+            cancelled = fields.bool("cancelled"),
             serverId = serverId
         )
-
 
     // ---------- مستند العضو users/{uid} ----------
 
     /**
      * حقول إنشاء مستند العضو عند أول دخول. الحالة والدور ثابتان
-     * هنا (active/member) ولا يملك العميل تغييرهما بعد ذلك.
+     * هنا (active/member) ونوع الحساب customer من تطبيق العميل،
+     * ولا يملك العميل تغيير status أو role بعد ذلك.
      */
     fun memberToFields(member: Member): Map<String, Any?> = linkedMapOf(
         "email" to member.email,
@@ -191,27 +342,28 @@ object FirestoreJson {
         "district" to member.district,
         "status" to MemberStatus.ACTIVE.serverValue,
         "role" to Member.ROLE_MEMBER,
+        "accountType" to Member.ACCOUNT_CUSTOMER,
         "createdAt" to member.createdAt,
         "lastLoginAt" to member.lastLoginAt
     )
 
     fun memberFromFields(fields: Map<String, Any?>, uid: String): Member = Member(
         uid = uid,
-        email = fields["email"]?.toString() ?: "",
-        name = fields["name"]?.toString() ?: "",
-        phone = fields["phone"]?.toString() ?: "",
-        district = fields["district"]?.toString() ?: "",
-        status = MemberStatus.fromServer(fields["status"]?.toString()),
-        role = fields["role"]?.toString()?.ifBlank { Member.ROLE_MEMBER }
-            ?: Member.ROLE_MEMBER,
-        createdAt = (fields["createdAt"] as? Number)?.toLong() ?: 0L,
-        lastLoginAt = (fields["lastLoginAt"] as? Number)?.toLong() ?: 0L
+        email = fields.str("email"),
+        name = fields.str("name"),
+        phone = fields.str("phone"),
+        district = fields.str("district"),
+        status = MemberStatus.fromServer(fields.str("status")),
+        role = fields.str("role").ifBlank { Member.ROLE_MEMBER },
+        accountType = fields.str("accountType").ifBlank { Member.ACCOUNT_CUSTOMER },
+        createdAt = fields.long("createdAt"),
+        lastLoginAt = fields.long("lastLoginAt")
     )
 
     /**
-     * الحقول الوحيدة التي يحدّثها العميل في مستنده: بياناته ووقت
-     * آخر دخول. لا status ولا role ولا email إطلاقًا.
-     * القيم الفارغة لا تمسح بيانات محفوظة من قبل.
+     * الحقول الوحيدة التي يحدّثها العميل في مستنده عند المزامنة:
+     * بياناته ووقت آخر دخول ونوع حسابه customer. لا status ولا
+     * role ولا email إطلاقًا. القيم الفارغة لا تمسح بيانات محفوظة.
      */
     fun memberProfilePatch(
         name: String,
@@ -223,23 +375,46 @@ object FirestoreJson {
         if (name.isNotBlank()) patch["name"] = name
         if (phone.isNotBlank()) patch["phone"] = phone
         if (district.isNotBlank()) patch["district"] = district
+        patch["accountType"] = Member.ACCOUNT_CUSTOMER
         patch["lastLoginAt"] = lastLoginAt
         return patch
     }
 
+    // ---------- استعلامات runQuery ----------
+
     /** جسم استعلام runQuery لجلب مستندات المستخدم وحده من مجموعة. */
-    fun ownerQueryBody(collection: String, ownerId: String): JSONObject {
+    fun ownerQueryBody(collection: String, ownerId: String): JSONObject =
+        equalityQueryBody(collection, "ownerId", ownerId, limit = 100)
+
+    /** استعلام مساواة على حقل واحد، تثبته قواعد الأمان من الشرط نفسه. */
+    fun equalityQueryBody(
+        collection: String,
+        field: String,
+        value: String,
+        limit: Int = 100
+    ): JSONObject {
         val where = JSONObject().put(
             "fieldFilter",
             JSONObject()
-                .put("field", JSONObject().put("fieldPath", "ownerId"))
+                .put("field", JSONObject().put("fieldPath", field))
                 .put("op", "EQUAL")
-                .put("value", JSONObject().put("stringValue", ownerId))
+                .put("value", JSONObject().put("stringValue", value))
         )
         val structured = JSONObject()
             .put("from", JSONArray().put(JSONObject().put("collectionId", collection)))
             .put("where", where)
-            .put("limit", 100)
+            .put("limit", limit)
+        return JSONObject().put("structuredQuery", structured)
+    }
+
+    /**
+     * استعلام مجموعة كاملة بلا شرط، للمجموعات التي يقرأها كل
+     * مسجل دخول (providers وproducts).
+     */
+    fun collectionQueryBody(collection: String, limit: Int = 100): JSONObject {
+        val structured = JSONObject()
+            .put("from", JSONArray().put(JSONObject().put("collectionId", collection)))
+            .put("limit", limit)
         return JSONObject().put("structuredQuery", structured)
     }
 }

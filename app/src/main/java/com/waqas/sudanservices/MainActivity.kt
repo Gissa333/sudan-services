@@ -1,8 +1,14 @@
 package com.waqas.sudanservices
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Color
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.graphics.Typeface
 import android.os.Bundle
 import android.os.Handler
@@ -24,14 +30,19 @@ import android.widget.TextView
 import android.widget.Toast
 import com.waqas.sudanservices.data.Cart
 import com.waqas.sudanservices.data.Catalog
+import com.waqas.sudanservices.data.GeoPoint
 import com.waqas.sudanservices.data.LocalStore
 import com.waqas.sudanservices.data.MemberLogic
 import com.waqas.sudanservices.data.MemberStatus
 import com.waqas.sudanservices.data.Order
 import com.waqas.sudanservices.data.OrderLine
+import com.waqas.sudanservices.data.OrderLogic
 import com.waqas.sudanservices.data.OrderStatus
 import com.waqas.sudanservices.data.Pricing
 import com.waqas.sudanservices.data.Profile
+import com.waqas.sudanservices.data.Provider
+import com.waqas.sudanservices.data.ProviderProduct
+import com.waqas.sudanservices.data.ProviderType
 import com.waqas.sudanservices.data.SchoolBooking
 import com.waqas.sudanservices.data.SchoolPlan
 import com.waqas.sudanservices.data.ServerSettings
@@ -41,8 +52,11 @@ import com.waqas.sudanservices.data.TripDirection
 import com.waqas.sudanservices.net.FirebaseClient
 import com.waqas.sudanservices.net.FirebaseException
 import com.waqas.sudanservices.ui.Design
+import com.waqas.sudanservices.ui.DrawnMapView
 import com.waqas.sudanservices.ui.IconDrawable
 import com.waqas.sudanservices.ui.IconType
+import com.waqas.sudanservices.ui.MapMarker
+import com.waqas.sudanservices.ui.MapMarkerKind
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -67,6 +81,17 @@ class MainActivity : Activity() {
     private val cart = Cart()
     private var orders: MutableList<Order> = mutableListOf()
     private var bookings: MutableList<SchoolBooking> = mutableListOf()
+    /** مقدمو خدمة حقيقيون وأصنافهم من الخادم؛ فارغة قبل الدخول أو عند غيابهم. */
+    private var providers: List<Provider> = emptyList()
+    private var providerProducts: List<ProviderProduct> = emptyList()
+    private var providersLoadAttempted: Boolean = false
+    /** نوع الشاشة الحالية لتحديثها عند وصول المقدمين دون إرباك العميل. */
+    private var screenKind: String = "home"
+    /** تحديث تتبع الطلب التلقائي أثناء فتح شاشته فقط. */
+    private var trackingRunnable: Runnable? = null
+    /** رد ملء موقع العميل بعد منح إذن الموقع. */
+    private var pendingLocationFill: ((GeoPoint?) -> Unit)? = null
+    private var locationListener: LocationListener? = null
 
     private lateinit var content: FrameLayout
     private val navItems = mutableMapOf<Tab, LinearLayout>()
@@ -102,8 +127,31 @@ class MainActivity : Activity() {
         root.addView(bottomNav())
         setContentView(root)
         replaceRoot(Tab.HOME) { homeScreen() }
-        // فحص حالة العضو عند بدء التطبيق إن وجدت جلسة.
-        if (settings.isSignedIn) checkMemberStatus()
+        // فحص حالة العضو عند بدء التطبيق إن وجدت جلسة،
+        // وقراءة مقدمي الخدمة الحقيقيين (تتطلب تسجيل الدخول).
+        if (settings.isSignedIn) {
+            checkMemberStatus()
+            loadProviders()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // العودة لشاشة التتبع تعيد تحديثها الحي بعد إيقافه في onPause.
+        if (screenKind == "orderDetail") refresh()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        stopTrackingAutoRefresh()
+        stopLocationUpdates()
+    }
+
+    override fun onDestroy() {
+        stopTrackingAutoRefresh()
+        stopLocationUpdates()
+        executor.shutdownNow()
+        super.onDestroy()
     }
 
     @Deprecated("Deprecated in Java")
@@ -135,6 +183,8 @@ class MainActivity : Activity() {
     private fun refresh() = render()
 
     private fun render() {
+        // أي تنقل يوقف تحديث التتبع التلقائي؛ شاشة التتبع تعيد تشغيله.
+        stopTrackingAutoRefresh()
         if (memberDeleted || MemberLogic.isFrozen(memberStatus)) {
             content.removeAllViews()
             content.addView(
@@ -428,9 +478,12 @@ class MainActivity : Activity() {
 
     private fun statusChip(status: OrderStatus): TextView {
         val (bg, fg) = when (status) {
-            OrderStatus.REVIEW -> Design.GOLD_SOFT to Design.GOLD_DEEP
+            OrderStatus.PENDING -> Design.GOLD_SOFT to Design.GOLD_DEEP
+            OrderStatus.ACCEPTED -> Design.SKY_SOFT to Design.SKY
             OrderStatus.PREPARING -> Design.SKY_SOFT to Design.SKY
-            OrderStatus.ON_WAY -> Design.VIOLET_SOFT to Design.VIOLET
+            OrderStatus.READY -> Design.GOLD_SOFT to Design.GOLD_DEEP
+            OrderStatus.PICKED_UP -> Design.VIOLET_SOFT to Design.VIOLET
+            OrderStatus.ON_THE_WAY -> Design.VIOLET_SOFT to Design.VIOLET
             OrderStatus.DELIVERED -> Design.GREEN_SOFT to Design.GREEN
             OrderStatus.CANCELLED -> Design.RED_SOFT to Design.RED
         }
@@ -458,9 +511,242 @@ class MainActivity : Activity() {
     private fun newId(prefix: String): String =
         prefix + "-" + UUID.randomUUID().toString().take(8)
 
+    private fun formatTime(millis: Long): String =
+        SimpleDateFormat("HH:mm", Locale.US).format(Date(millis))
+
+    // ---------- مقدمو الخدمة الحقيقيون ----------
+
+    /**
+     * يقرأ مقدمي الخدمة وأصنافهم من الخادم بعد تسجيل الدخول.
+     * عند غيابهم أو تعذر الاتصال تبقى البيانات التجريبية احتياطًا
+     * بصمت، دون أي شارات تقنية تربك العميل.
+     */
+    private fun loadProviders(force: Boolean = false) {
+        if (!settings.isSignedIn) return
+        if (providersLoadAttempted && !force) return
+        providersLoadAttempted = true
+        runAsync({
+            val (loadedProviders, loadedProducts) =
+                FirebaseClient(settings).fetchProvidersAndProducts()
+            providers = loadedProviders
+            providerProducts = loadedProducts
+            local.saveSettings(settings)
+            null
+        }) { error ->
+            if (error == null && providers.isNotEmpty() &&
+                screenKind in listOf("home", "storeList", "search")
+            ) {
+                refresh()
+            }
+        }
+    }
+
+    /** متجر واجهة مقدم حقيقي بأصنافه المتاحة فقط. */
+    private fun providerStore(provider: Provider): Store =
+        provider.toStore(providerProducts)
+
+    private fun realProvidersOfType(type: ProviderType): List<Provider> =
+        providers.filter { it.type == type }
+
+    // ---------- موقع العميل ----------
+
+    /**
+     * يلتقط موقع الجهاز بإذن الموقع وقت الاستعمال؛ عند الرفض أو
+     * التعذر يعيد null فيستعمل العميل إحداثيات يدوية أو الافتراضي.
+     */
+    private fun requestDeviceLocation(fill: (GeoPoint?) -> Unit) {
+        val granted = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED ||
+            checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            fillDeviceLocation(fill)
+        } else {
+            pendingLocationFill = fill
+            requestPermissions(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                ),
+                LOCATION_REQUEST_CODE
+            )
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != LOCATION_REQUEST_CODE) return
+        val fill = pendingLocationFill
+        pendingLocationFill = null
+        val granted = grantResults.any { it == PackageManager.PERMISSION_GRANTED }
+        if (granted && fill != null) {
+            fillDeviceLocation(fill)
+        } else {
+            toast("بدون إذن الموقع سنستعمل عنوانك المكتوب، ويمكنك كتابة الإحداثيات يدويًا.")
+            fill?.invoke(null)
+        }
+    }
+
+    private fun fillDeviceLocation(fill: (GeoPoint?) -> Unit) {
+        val manager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        if (manager == null) {
+            fill(null)
+            return
+        }
+        try {
+            val providersToTry = listOf(
+                LocationManager.GPS_PROVIDER,
+                LocationManager.NETWORK_PROVIDER,
+                LocationManager.PASSIVE_PROVIDER
+            )
+            var best: Location? = null
+            for (name in providersToTry) {
+                val last = try {
+                    manager.getLastKnownLocation(name)
+                } catch (e: Exception) {
+                    null
+                }
+                val currentBest = best
+                if (last != null && (currentBest == null || last.time > currentBest.time)) {
+                    best = last
+                }
+            }
+            val fresh = best?.takeIf {
+                System.currentTimeMillis() - it.time < 10 * 60_000L
+            }
+            if (fresh != null) {
+                fill(GeoPoint(fresh.latitude, fresh.longitude))
+                return
+            }
+            // لا موقع حديث محفوظ: ننتظر قراءة واحدة بمهلة قصيرة.
+            toast("جارٍ التقاط موقعك…")
+            var answered = false
+            val listener = object : LocationListener {
+                override fun onLocationChanged(location: Location) {
+                    if (answered) return
+                    answered = true
+                    stopLocationUpdates()
+                    fill(GeoPoint(location.latitude, location.longitude))
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
+                override fun onProviderEnabled(provider: String) = Unit
+                override fun onProviderDisabled(provider: String) = Unit
+            }
+            locationListener = listener
+            var requested = false
+            for (name in providersToTry) {
+                try {
+                    if (manager.isProviderEnabled(name)) {
+                        manager.requestLocationUpdates(name, 0L, 0f, listener, Looper.getMainLooper())
+                        requested = true
+                    }
+                } catch (e: Exception) {
+                    // مزود غير متاح؛ نجرب غيره.
+                }
+            }
+            if (!requested) {
+                locationListener = null
+                fill(best?.let { GeoPoint(it.latitude, it.longitude) })
+                return
+            }
+            mainHandler.postDelayed({
+                if (!answered) {
+                    answered = true
+                    stopLocationUpdates()
+                    fill(best?.let { GeoPoint(it.latitude, it.longitude) })
+                }
+            }, 8_000L)
+        } catch (e: SecurityException) {
+            fill(null)
+        } catch (e: Exception) {
+            fill(null)
+        }
+    }
+
+    private fun stopLocationUpdates() {
+        val listener = locationListener ?: return
+        locationListener = null
+        try {
+            val manager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            manager?.removeUpdates(listener)
+        } catch (e: Exception) {
+            // لا شيء يلزم عند التعذر.
+        }
+    }
+
+    // ---------- تتبع الطلب الحي ----------
+
+    /** يوقف التحديث التلقائي لشاشة التتبع عند مغادرتها. */
+    private fun stopTrackingAutoRefresh() {
+        trackingRunnable?.let { mainHandler.removeCallbacks(it) }
+        trackingRunnable = null
+    }
+
+    /**
+     * تحديث تلقائي كل 15 ثانية أثناء فتح شاشة تتبع طلب على الخادم
+     * لم يُسلَّم ولم يُلغَ؛ يتوقف عند أي تنقل أو إيقاف التطبيق.
+     */
+    private fun startTrackingAutoRefresh(order: Order) {
+        stopTrackingAutoRefresh()
+        if (!settings.isSignedIn || order.serverId.isBlank()) return
+        val status = order.effectiveStatus()
+        if (status == OrderStatus.DELIVERED || status == OrderStatus.CANCELLED) return
+        val serverId = order.serverId
+        val runnable = Runnable {
+            refreshSingleOrder(serverId, showResult = false)
+        }
+        trackingRunnable = runnable
+        mainHandler.postDelayed(runnable, TRACKING_REFRESH_MILLIS)
+    }
+
+    /** يجلب أحدث نسخة من طلب واحد بكل حقوله ويعيد رسم الشاشة. */
+    private fun refreshSingleOrder(serverId: String, showResult: Boolean) {
+        if (!settings.isSignedIn || serverId.isBlank()) return
+        runAsync({
+            val fresh = FirebaseClient(settings).fetchOrder(serverId)
+            local.saveSettings(settings)
+            val index = orders.indexOfFirst { it.serverId == serverId }
+            if (index >= 0) {
+                // نحتفظ بالمعرّف المحلي حتى لا تنكسر روابط الشاشات.
+                orders[index] = fresh.copy(id = orders[index].id)
+            } else {
+                orders.add(0, fresh)
+            }
+            local.saveOrders(orders)
+            null
+        }) { error ->
+            if (error == null) {
+                if (showResult) toast("تم تحديث طلبك.")
+                // لا نعيد رسم شاشة أخرى إن غادر العميل التتبع أثناء الجلب.
+                if (screenKind == "orderDetail") refresh()
+            } else if (showResult) {
+                toast(error)
+            } else {
+                // تعذر لحظي أثناء التتبع: نعيد المحاولة بعد المهلة
+                // ما دامت شاشة التتبع مفتوحة.
+                val current = orders.firstOrNull { it.serverId == serverId }
+                if (current != null && screenKind == "orderDetail") {
+                    startTrackingAutoRefresh(current)
+                }
+            }
+        }
+    }
+
+    private companion object {
+        const val LOCATION_REQUEST_CODE = 42
+        const val TRACKING_REFRESH_MILLIS = 15_000L
+    }
+
     // ---------- الشاشة الرئيسية ----------
 
     private fun homeScreen(): View {
+        screenKind = "home"
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
@@ -607,12 +893,22 @@ class MainActivity : Activity() {
         offersScroll.addView(offersRow)
         body.addView(offersScroll)
 
-        // قريب منك
-        body.addView(sectionTitle("قريب منك", "كل البقالات") {
-            go { storeListScreen(ServiceType.GROCERY) }
-        })
-        Catalog.allStores.sortedByDescending { it.rating }.take(5).forEach { store ->
-            body.addView(storeCard(store), fullWidth(storeCard(store), topMarginDp = 10))
+        // مقدمو خدمة حقيقيون قريبون إن وجدوا على الخادم؛ وإلا
+        // البيانات التجريبية احتياطًا كما هي دون إرباك العميل.
+        if (providers.isNotEmpty()) {
+            body.addView(sectionTitle("مقدمو خدمة قريبون"))
+            providers.forEach { provider ->
+                val card = providerCard(provider)
+                body.addView(card, fullWidth(card, topMarginDp = 10))
+            }
+        } else {
+            body.addView(sectionTitle("قريب منك", "كل البقالات") {
+                go { storeListScreen(ServiceType.GROCERY) }
+            })
+            Catalog.allStores.sortedByDescending { it.rating }.take(5).forEach { store ->
+                val card = storeCard(store)
+                body.addView(card, fullWidth(card, topMarginDp = 10))
+            }
         }
 
         page.addView(scrollPage(body))
@@ -628,7 +924,72 @@ class MainActivity : Activity() {
         val onClick: () -> Unit
     )
 
+    /**
+     * بطاقة مقدم خدمة حقيقي بكل تفاصيله التي أضافها: النوع والوصف
+     * والحي والعنوان والهاتف ورسوم التوصيل والحد الأدنى، وشارة
+     * مفتوح/مغلق. تفتح صفحته بأصنافه وموقعه على الخريطة.
+     */
+    private fun providerCard(provider: Provider): View {
+        val card = cardBox()
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val (icon, colors) = orderIcon(provider.type.serviceType)
+        row.addView(iconBadge(icon, colors.first, colors.second, 56))
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(dp(12), 0, 0, 0)
+        }
+        texts.addView(tv(provider.name, 16f, Design.INK, bold = true))
+        texts.addView(tv(provider.type.label, 12f, Design.GREEN, bold = true))
+        if (provider.description.isNotBlank()) {
+            texts.addView(tv(provider.description, 13f, Design.MUTED))
+        }
+        val place = listOf(provider.district, provider.address)
+            .filter { it.isNotBlank() }.joinToString(" — ")
+        if (place.isNotBlank()) {
+            texts.addView(tv(place, 12f, Design.MUTED))
+        }
+        if (provider.phone.isNotBlank()) {
+            texts.addView(tv("الهاتف: ${provider.phone}", 12f, Design.MUTED))
+        }
+        texts.addView(
+            tv(
+                "توصيل ${Pricing.formatSdg(provider.deliveryFee)} • " +
+                    "الحد الأدنى ${Pricing.formatSdg(provider.minOrder)}",
+                12f, Design.MUTED
+            )
+        )
+        row.addView(
+            texts,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        val openChip = tv(
+            if (provider.open) "مفتوح الآن" else "مغلق",
+            12f,
+            if (provider.open) Design.GREEN else Design.RED,
+            bold = true
+        ).apply {
+            background = Design.pill(
+                this@MainActivity,
+                if (provider.open) Design.GREEN_SOFT else Design.RED_SOFT
+            )
+            setPadding(dp(12), dp(5), dp(12), dp(5))
+            gravity = Gravity.CENTER
+        }
+        row.addView(openChip)
+        card.addView(row)
+        if (!provider.open) card.alpha = 0.75f
+        Design.pressable(card)
+        card.setOnClickListener { go { storeDetailScreen(providerStore(provider)) } }
+        return card
+    }
+
     private fun storeCard(store: Store): View {
+        store.provider?.let { return providerCard(it) }
         val card = cardBox()
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -705,17 +1066,40 @@ class MainActivity : Activity() {
     }
 
     private fun searchResultsScreen(query: String): View {
+        screenKind = "search"
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
         }
         page.addView(screenHeader("نتائج البحث", "عن: $query"))
         val body = pageColumn()
+        val matchingProviders = providers.filter { provider ->
+            provider.name.contains(query) || provider.district.contains(query) ||
+                provider.description.contains(query) ||
+                providerProducts.any {
+                    it.providerId == provider.id && it.available && it.name.contains(query)
+                }
+        }
+        matchingProviders.forEach { provider ->
+            val card = providerCard(provider)
+            body.addView(card, fullWidth(card, topMarginDp = 10))
+            providerProducts
+                .filter { it.providerId == provider.id && it.available && it.name.contains(query) }
+                .take(3)
+                .forEach { product ->
+                    body.addView(
+                        tv(
+                            "• ${product.name} — ${Pricing.formatSdg(product.price)} في ${provider.name}",
+                            13f, Design.MUTED
+                        ).apply { setPadding(dp(10), dp(4), dp(10), 0) }
+                    )
+                }
+        }
         val matchingStores = Catalog.allStores.filter { store ->
             store.name.contains(query) || store.area.contains(query) ||
                 store.products.any { it.name.contains(query) }
         }
-        if (matchingStores.isEmpty()) {
+        if (matchingStores.isEmpty() && matchingProviders.isEmpty()) {
             body.addView(spacer(24))
             body.addView(tv("ما لقينا نتائج عن «$query». جرّب كلمة تانية.", 15f, Design.MUTED).apply {
                 gravity = Gravity.CENTER
@@ -741,6 +1125,7 @@ class MainActivity : Activity() {
     // ---------- المتاجر والمنتجات ----------
 
     private fun storeListScreen(type: ServiceType): View {
+        screenKind = "storeList"
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
@@ -753,32 +1138,105 @@ class MainActivity : Activity() {
             )
         )
         val body = pageColumn()
-        val stores = if (isGrocery) Catalog.groceryStores else Catalog.restaurants
-        stores.forEach { store ->
-            body.addView(storeCard(store), fullWidth(storeCard(store), topMarginDp = 10))
+        // مقدمون حقيقيون من هذا النوع إن وجدوا؛ وإلا التجريبي احتياطًا.
+        val realType = if (isGrocery) ProviderType.GROCERY else ProviderType.RESTAURANT
+        val real = realProvidersOfType(realType)
+        if (real.isNotEmpty()) {
+            real.forEach { provider ->
+                val card = providerCard(provider)
+                body.addView(card, fullWidth(card, topMarginDp = 10))
+            }
+        } else {
+            val stores = if (isGrocery) Catalog.groceryStores else Catalog.restaurants
+            stores.forEach { store ->
+                val card = storeCard(store)
+                body.addView(card, fullWidth(card, topMarginDp = 10))
+            }
         }
         page.addView(scrollPage(body))
         return page
     }
 
     private fun storeDetailScreen(store: Store): View {
+        screenKind = "storeDetail"
+        val provider = store.provider
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
         }
-        page.addView(screenHeader(store.name, "${store.area} • ★ ${store.rating} • ${store.deliveryMinutes} دقيقة"))
+        page.addView(
+            screenHeader(
+                store.name,
+                if (provider != null) {
+                    listOf(provider.type.label, provider.district)
+                        .filter { it.isNotBlank() }.joinToString(" • ")
+                } else {
+                    "${store.area} • ★ ${store.rating} • ${store.deliveryMinutes} دقيقة"
+                }
+            )
+        )
 
         val body = pageColumn()
         val info = cardBox(Design.GOLD_SOFT)
-        info.addView(tv(store.tagline, 14f, Design.INK, bold = true))
-        info.addView(
-            tv(
-                "رسوم التوصيل ${Pricing.formatSdg(store.deliveryFee)} • الحد الأدنى ${Pricing.formatSdg(store.minOrder)} • " +
-                    "توصيل مجاني فوق ${Pricing.formatSdg(Cart.FREE_DELIVERY_THRESHOLD)}",
-                13f, Design.MUTED
+        if (provider != null) {
+            // كل تفاصيل المقدم كما أضافها هو.
+            info.addView(
+                tv(
+                    if (provider.open) "مفتوح الآن ويستقبل الطلبات" else "مغلق الآن، لا يمكن الطلب منه",
+                    14f,
+                    if (provider.open) Design.GREEN else Design.RED,
+                    bold = true
+                )
             )
-        )
+            if (provider.description.isNotBlank()) {
+                info.addView(tv(provider.description, 14f, Design.INK))
+            }
+            val place = listOf(provider.district, provider.address)
+                .filter { it.isNotBlank() }.joinToString(" — ")
+            if (place.isNotBlank()) info.addView(tv("العنوان: $place", 13f, Design.MUTED))
+            if (provider.phone.isNotBlank()) {
+                info.addView(tv("الهاتف: ${provider.phone}", 13f, Design.MUTED))
+            }
+            info.addView(
+                tv(
+                    "رسوم التوصيل ${Pricing.formatSdg(provider.deliveryFee)} • " +
+                        "الحد الأدنى للطلب ${Pricing.formatSdg(provider.minOrder)}",
+                    13f, Design.MUTED
+                )
+            )
+        } else {
+            info.addView(tv(store.tagline, 14f, Design.INK, bold = true))
+            info.addView(
+                tv(
+                    "رسوم التوصيل ${Pricing.formatSdg(store.deliveryFee)} • الحد الأدنى ${Pricing.formatSdg(store.minOrder)} • " +
+                        "توصيل مجاني فوق ${Pricing.formatSdg(Cart.FREE_DELIVERY_THRESHOLD)}",
+                    13f, Design.MUTED
+                )
+            )
+        }
         body.addView(info, fullWidth(info))
+
+        // موقع المقدم على خريطة مرسومة، وموقع العميل إن عُرف.
+        if (provider != null && provider.hasLocation) {
+            val markers = mutableListOf(
+                MapMarker(provider.location, provider.name, MapMarkerKind.PROVIDER)
+            )
+            val route = mutableListOf(provider.location)
+            if (profile.hasLocation) {
+                val customer = GeoPoint(profile.latitude, profile.longitude)
+                markers.add(MapMarker(customer, "موقعك", MapMarkerKind.CUSTOMER))
+                route.add(customer)
+            }
+            val map = DrawnMapView(this, markers, route)
+            body.addView(map, fullWidth(map, topMarginDp = 12))
+        }
+        if (provider != null && store.products.isEmpty()) {
+            body.addView(spacer(16))
+            body.addView(
+                tv("لا توجد أصناف متاحة عند هذا المقدم حاليًا.", 14f, Design.MUTED)
+                    .apply { gravity = Gravity.CENTER }
+            )
+        }
 
         val productsBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -788,7 +1246,7 @@ class MainActivity : Activity() {
 
         fun renderCartBar() {
             cartBarBox.removeAllViews()
-            if (!cart.isEmpty && cart.store?.id == store.id) {
+            if (store.isOpen && !cart.isEmpty && cart.store?.id == store.id) {
                 val bar = btn(
                     "عرض السلة • ${cart.itemCount} صنف • ${Pricing.formatSdg(cart.total)}",
                     Design.BtnStyle.ACCENT
@@ -822,7 +1280,11 @@ class MainActivity : Activity() {
                 }
                 texts.addView(
                     tv(
-                        "${Pricing.formatSdg(product.price)} / ${product.unit}",
+                        if (product.unit.isBlank()) {
+                            Pricing.formatSdg(product.price)
+                        } else {
+                            "${Pricing.formatSdg(product.price)} / ${product.unit}"
+                        },
                         14f, Design.GREEN, bold = true
                     )
                 )
@@ -830,10 +1292,20 @@ class MainActivity : Activity() {
                     texts,
                     LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 )
-                row.addView(qtyStepper(store, product.id) {
-                    renderProducts(category)
-                    renderCartBar()
-                })
+                if (store.isOpen) {
+                    row.addView(qtyStepper(store, product.id) {
+                        renderProducts(category)
+                        renderCartBar()
+                    })
+                } else {
+                    // المقدم المغلق لا يُطلب منه.
+                    row.addView(
+                        tv("مغلق", 12f, Design.RED, bold = true).apply {
+                            background = Design.pill(this@MainActivity, Design.RED_SOFT)
+                            setPadding(dp(12), dp(5), dp(12), dp(5))
+                        }
+                    )
+                }
                 card.addView(row)
                 productsBox.addView(card, fullWidth(card, topMarginDp = 10))
             }
@@ -942,6 +1414,7 @@ class MainActivity : Activity() {
     // ---------- السلة وإتمام الطلب ----------
 
     private fun checkoutScreen(): View {
+        screenKind = "checkout"
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
@@ -991,7 +1464,7 @@ class MainActivity : Activity() {
                 if (cart.deliveryFee == 0L) "مجاني" else Pricing.formatSdg(cart.deliveryFee),
                 color = if (cart.deliveryFee == 0L) Design.GREEN else Design.INK
             )
-            if (cart.deliveryFee > 0) {
+            if (!store.isRealProvider && cart.deliveryFee > 0) {
                 val remaining = Cart.FREE_DELIVERY_THRESHOLD - cart.subtotal
                 card.addView(
                     tv(
@@ -1067,6 +1540,60 @@ class MainActivity : Activity() {
         body.addView(phoneInput, fullWidth(phoneInput, topMarginDp = 10))
         val notesInput = input("ملاحظات (اختياري): بدون بصل، اتصل عند الوصول…", "", singleLine = false)
         body.addView(notesInput, fullWidth(notesInput, topMarginDp = 10))
+
+        // موقع العميل: التقاط من الجهاز بإذنه، أو إحداثيات يدوية
+        // اختيارية، أو وسط الخرطوم افتراضيًا مع الحي والعنوان.
+        body.addView(sectionTitle("موقعك على الخريطة"))
+        val districtInput = input("الحي", profile.area)
+        body.addView(districtInput, fullWidth(districtInput))
+        val coordRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val latInput = input(
+            "خط العرض (اختياري)",
+            if (profile.hasLocation) profile.latitude.toString() else "",
+            InputType.TYPE_CLASS_NUMBER or
+                InputType.TYPE_NUMBER_FLAG_DECIMAL or
+                InputType.TYPE_NUMBER_FLAG_SIGNED
+        )
+        val lngInput = input(
+            "خط الطول (اختياري)",
+            if (profile.hasLocation) profile.longitude.toString() else "",
+            InputType.TYPE_CLASS_NUMBER or
+                InputType.TYPE_NUMBER_FLAG_DECIMAL or
+                InputType.TYPE_NUMBER_FLAG_SIGNED
+        )
+        coordRow.addView(
+            latInput,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        val lngParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        lngParams.marginStart = dp(10)
+        coordRow.addView(lngInput, lngParams)
+        body.addView(coordRow, fullWidth(coordRow, topMarginDp = 10))
+        val locateButton = btn("استخدم موقعي الحالي", Design.BtnStyle.SOFT) {
+            requestDeviceLocation { point ->
+                if (point != null && point.isValid) {
+                    latInput.setText(point.lat.toString())
+                    lngInput.setText(point.lng.toString())
+                    profile.latitude = point.lat
+                    profile.longitude = point.lng
+                    local.saveProfile(profile)
+                    toast("تم التقاط موقعك.")
+                } else {
+                    toast("تعذر التقاط الموقع، اكتب الإحداثيات يدويًا أو اتركها وسنستعمل عنوانك.")
+                }
+            }
+        }
+        body.addView(locateButton, fullWidth(locateButton, topMarginDp = 10))
+        body.addView(spacer(8))
+        body.addView(
+            tv(
+                "الموقع يساعد المندوب يصلك بسرعة. إن تركته فارغًا نعتمد على حيّك وعنوانك المكتوب.",
+                12f, Design.MUTED
+            )
+        )
         body.addView(spacer(8))
         body.addView(
             tv("الدفع نقدًا عند الاستلام، أو تحويل بنكي ينسّقه معك المندوب.", 13f, Design.MUTED)
@@ -1075,24 +1602,71 @@ class MainActivity : Activity() {
         confirmButton = btn("تأكيد الطلب • ${Pricing.formatSdg(cart.total)}") {
             val address = addressInput.text.toString().trim()
             val phone = phoneInput.text.toString().trim()
+            val district = districtInput.text.toString().trim()
+            val latText = latInput.text.toString().trim()
+            val lngText = lngInput.text.toString().trim()
+            val manualLat = latText.toDoubleOrNull()
+            val manualLng = lngText.toDoubleOrNull()
+            val manualPoint = if (manualLat != null && manualLng != null) {
+                GeoPoint(manualLat, manualLng)
+            } else {
+                null
+            }
+            val provider = store.provider
             when {
+                !canPlaceOrdersOrWarn() -> Unit
+                provider != null && !provider.open ->
+                    toast("هذا المقدم مغلق الآن، اختر مقدمًا مفتوحًا.")
+                provider != null && !settings.isSignedIn ->
+                    toast("سجّل الدخول من حسابي أولًا حتى يصل طلبك إلى ${provider.name}.")
                 !cart.meetsMinOrder -> toast("أكمل الحد الأدنى للطلب أولًا.")
                 address.isBlank() -> toast("اكتب عنوان التوصيل.")
                 phone.length < 9 -> toast("اكتب رقم هاتف صحيح للتواصل.")
+                (latText.isNotBlank() || lngText.isNotBlank()) &&
+                    (manualPoint == null || !manualPoint.isValid) ->
+                    toast("الإحداثيات غير صحيحة، راجعها أو اتركها فارغة.")
                 else -> {
+                    // موقع العميل: يدوي/ملتقط، وإلا وسط الخرطوم افتراضيًا.
+                    val customerPoint = manualPoint ?: GeoPoint.KHARTOUM
+                    val now = System.currentTimeMillis()
+                    val lines = cart.toOrderLines()
                     val order = Order(
                         id = newId("ORD"),
                         type = store.type,
                         title = store.name,
-                        lines = cart.toOrderLines(),
+                        lines = lines,
                         subtotal = cart.subtotal,
+                        // رسوم المقدم الحقيقي كما حددها هو.
                         deliveryFee = cart.deliveryFee,
                         total = cart.total,
                         address = address,
                         phone = phone,
                         notes = notesInput.text.toString().trim(),
-                        createdAt = System.currentTimeMillis()
+                        createdAt = now,
+                        status = OrderStatus.PENDING,
+                        customerName = profile.name,
+                        customerDistrict = district.ifBlank { profile.area },
+                        customerLat = customerPoint.lat,
+                        customerLng = customerPoint.lng,
+                        providerId = provider?.id ?: "",
+                        providerName = provider?.name ?: store.name,
+                        providerType = provider?.type?.serverValue ?: "",
+                        providerDistrict = provider?.district ?: store.area,
+                        providerAddress = provider?.address ?: "",
+                        providerPhone = provider?.phone ?: "",
+                        providerLat = provider?.lat ?: 0.0,
+                        providerLng = provider?.lng ?: 0.0,
+                        itemsText = OrderLogic.itemsText(lines),
+                        updatedAt = now
                     )
+                    if (manualPoint != null) {
+                        profile.latitude = manualPoint.lat
+                        profile.longitude = manualPoint.lng
+                    }
+                    if (district.isNotBlank()) profile.area = district
+                    profile.address = address
+                    profile.phone = phone
+                    local.saveProfile(profile)
                     cart.clear()
                     submitOrder(order)
                 }
@@ -1236,18 +1810,33 @@ class MainActivity : Activity() {
                 phone.length < 9 -> toast("اكتب رقم هاتف صحيح.")
                 else -> {
                     val timeNote = timeInput.text.toString().trim()
+                    val now = System.currentTimeMillis()
+                    val lines = listOf(OrderLine(description, 1, fee))
+                    val customerPoint = if (profile.hasLocation) {
+                        GeoPoint(profile.latitude, profile.longitude)
+                    } else {
+                        GeoPoint.KHARTOUM
+                    }
                     val order = Order(
                         id = newId("SRV"),
                         type = type,
                         title = title,
-                        lines = listOf(OrderLine(description, 1, fee)),
+                        lines = lines,
                         subtotal = fee,
                         deliveryFee = 0L,
                         total = fee,
                         address = address,
                         phone = phone,
                         notes = if (timeNote.isBlank()) "" else "الموعد المناسب: $timeNote",
-                        createdAt = System.currentTimeMillis()
+                        createdAt = now,
+                        status = OrderStatus.PENDING,
+                        customerName = profile.name,
+                        customerDistrict = profile.area,
+                        customerLat = customerPoint.lat,
+                        customerLng = customerPoint.lng,
+                        providerName = title,
+                        itemsText = OrderLogic.itemsText(lines),
+                        updatedAt = now
                     )
                     submitOrder(order)
                 }
@@ -1553,6 +2142,7 @@ class MainActivity : Activity() {
     // ---------- طلباتي ----------
 
     private fun ordersScreen(): View {
+        screenKind = "orders"
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
@@ -1614,6 +2204,7 @@ class MainActivity : Activity() {
         ServiceType.PHARMACY -> IconType.PHARMACY to (Design.GREEN_SOFT to Design.GREEN)
         ServiceType.HOME_SERVICE -> IconType.WRENCH to (Design.VIOLET_SOFT to Design.VIOLET)
         ServiceType.CLEANING -> IconType.LEAF to (Design.SKY_SOFT to Design.SKY)
+        ServiceType.OTHER -> IconType.BOX to (Design.SAND to Design.GOLD_DEEP)
     }
 
     private fun orderCard(order: Order): View {
@@ -1632,6 +2223,11 @@ class MainActivity : Activity() {
         }
         texts.addView(tv(order.title, 16f, Design.INK, bold = true))
         texts.addView(tv("${order.type.label} • ${formatDate(order.createdAt)}", 12f, Design.MUTED))
+        if (order.hasCourier) {
+            texts.addView(
+                tv("المندوب: ${order.courierName}", 12f, Design.GOLD_DEEP, bold = true)
+            )
+        }
         texts.addView(
             tv(Pricing.formatSdg(order.total), 14f, Design.GREEN, bold = true)
         )
@@ -1642,59 +2238,127 @@ class MainActivity : Activity() {
         row.addView(statusChip(order.effectiveStatus()))
         card.addView(row)
         Design.pressable(card)
-        card.setOnClickListener { go { orderDetailScreen(order) } }
+        val orderId = order.id
+        card.setOnClickListener { go { orderDetailScreen(orderId) } }
         return card
     }
 
-    private fun orderDetailScreen(order: Order): View {
+    /**
+     * شاشة تتبع طلب واحد: خط مراحل عربي بأوقاتها، بيانات المقدم
+     * والمندوب، وخريطة مرسومة بموقع المقدم والعميل والمندوب الحي
+     * وخط المسار. تحديث يدوي وتلقائي كل 15 ثانية أثناء فتحها فقط.
+     * تُفتح بالمعرّف حتى يعكس إعادة الرسم أحدث نسخة من الخادم.
+     */
+    private fun orderDetailScreen(orderId: String): View {
+        screenKind = "orderDetail"
+        val order = orders.firstOrNull { it.id == orderId }
+            ?: orders.firstOrNull { it.serverId == orderId }
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
         }
-        page.addView(screenHeader(order.title, "${order.type.label} • ${formatDate(order.createdAt)}"))
+        if (order == null) {
+            page.addView(screenHeader("طلباتي"))
+            val body = pageColumn()
+            body.addView(spacer(24))
+            body.addView(
+                tv("هذا الطلب لم يعد موجودًا.", 15f, Design.MUTED)
+                    .apply { gravity = Gravity.CENTER }
+            )
+            page.addView(scrollPage(body))
+            return page
+        }
+        page.addView(
+            screenHeader(
+                order.title.ifBlank { "طلبك" },
+                "${order.type.label} • ${formatDate(order.createdAt)}"
+            )
+        )
         val body = pageColumn()
         val status = order.effectiveStatus()
 
-        // خط التتبع الزمني
+        // زر تحديث التتبع من الخادم
+        if (settings.isSignedIn && order.serverId.isNotBlank()) {
+            val refreshButton = btn("تحديث التتبع", Design.BtnStyle.SOFT) {
+                refreshSingleOrder(order.serverId, showResult = true)
+            }
+            body.addView(refreshButton, fullWidth(refreshButton, topMarginDp = 4))
+        }
+
+        // خط مراحل التتبع
         val timelineCard = cardBox()
         timelineCard.addView(tv("تتبع الطلب", 16f, Design.GREEN_DEEP, bold = true))
         if (status == OrderStatus.CANCELLED) {
             timelineCard.addView(tv("هذا الطلب ملغي.", 14f, Design.RED, bold = true))
+            if (order.cancelReason.isNotBlank()) {
+                timelineCard.addView(
+                    tv("سبب الإلغاء: ${order.cancelReason}", 13f, Design.MUTED)
+                )
+            }
+            if (order.cancelledAt > 0L) {
+                timelineCard.addView(
+                    tv("وقت الإلغاء: ${formatDate(order.cancelledAt)}", 13f, Design.MUTED)
+                )
+            }
         } else {
-            val steps = listOf(
-                OrderStatus.REVIEW, OrderStatus.PREPARING,
-                OrderStatus.ON_WAY, OrderStatus.DELIVERED
-            )
-            steps.forEachIndexed { index, step ->
-                val reached = status.ordinal >= step.ordinal
+            val stages = OrderLogic.trackingStages(order)
+            stages.forEachIndexed { index, stage ->
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     layoutDirection = View.LAYOUT_DIRECTION_RTL
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(0, dp(6), 0, dp(6))
                 }
-                val dot = tv(if (reached) "✓" else "•", 14f, Color.WHITE, bold = true).apply {
+                val dot = tv(if (stage.reached) "✓" else "•", 14f, Color.WHITE, bold = true).apply {
                     gravity = Gravity.CENTER
                     background = Design.circle(
-                        if (reached) Design.GREEN else Design.LINE,
-                        if (reached) Design.GOLD else Color.TRANSPARENT,
-                        1, this@MainActivity
+                        if (stage.reached) Design.GREEN else Design.LINE,
+                        if (stage.current) Design.GOLD else Color.TRANSPARENT,
+                        if (stage.current) 2 else 1, this@MainActivity
                     )
                     layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
                 }
                 row.addView(dot)
-                row.addView(
+                val stageTexts = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutDirection = View.LAYOUT_DIRECTION_RTL
+                    setPadding(dp(10), 0, 0, 0)
+                }
+                stageTexts.addView(
                     tv(
-                        step.label, 14f,
-                        if (reached) Design.INK else Design.MUTED,
-                        bold = step == status
-                    ).apply { setPadding(dp(10), 0, 0, 0) }
+                        stage.label, 14f,
+                        if (stage.reached) Design.INK else Design.MUTED,
+                        bold = stage.current
+                    )
                 )
+                if (stage.atMillis > 0L) {
+                    stageTexts.addView(
+                        tv(formatDate(stage.atMillis), 12f, Design.MUTED)
+                    )
+                }
+                row.addView(
+                    stageTexts,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                )
+                if (stage.current) {
+                    row.addView(
+                        tv("الآن", 11f, Design.GOLD_DEEP, bold = true).apply {
+                            background = Design.pill(this@MainActivity, Design.GOLD_SOFT)
+                            setPadding(dp(10), dp(4), dp(10), dp(4))
+                        }
+                    )
+                }
                 timelineCard.addView(row)
-                if (index < steps.lastIndex) {
+                if (index < stages.lastIndex) {
                     timelineCard.addView(
                         View(this).apply {
-                            setBackgroundColor(if (reached) Design.GREEN else Design.LINE)
+                            setBackgroundColor(
+                                if (stage.reached && stages[index + 1].reached) {
+                                    Design.GREEN
+                                } else {
+                                    Design.LINE
+                                }
+                            )
                             layoutParams = LinearLayout.LayoutParams(dp(3), dp(14)).apply {
                                 marginStart = dp(13)
                             }
@@ -1703,10 +2367,102 @@ class MainActivity : Activity() {
                 }
             }
         }
-        body.addView(timelineCard, fullWidth(timelineCard))
+        body.addView(timelineCard, fullWidth(timelineCard, topMarginDp = 12))
 
+        // خريطة التتبع: المقدم والعميل والمندوب الحي وخط المسار
+        val markers = mutableListOf<MapMarker>()
+        val route = mutableListOf<GeoPoint>()
+        if (order.hasProviderLocation) {
+            val point = GeoPoint(order.providerLat, order.providerLng)
+            markers.add(
+                MapMarker(
+                    point,
+                    order.providerName.ifBlank { "المقدم" },
+                    MapMarkerKind.PROVIDER
+                )
+            )
+            route.add(point)
+        }
+        if (order.hasCourierLocation) {
+            val point = GeoPoint(order.courierLat, order.courierLng)
+            markers.add(
+                MapMarker(
+                    point,
+                    order.courierName.ifBlank { "المندوب" },
+                    MapMarkerKind.COURIER
+                )
+            )
+            route.add(point)
+        }
+        if (order.hasCustomerLocation) {
+            val point = GeoPoint(order.customerLat, order.customerLng)
+            markers.add(MapMarker(point, "موقعك", MapMarkerKind.CUSTOMER))
+            route.add(point)
+        }
+        if (markers.isNotEmpty()) {
+            body.addView(sectionTitle("على الخريطة"))
+            val map = DrawnMapView(this, markers, route)
+            body.addView(map, fullWidth(map))
+            if (order.hasCourierLocation && order.courierUpdatedAt > 0L) {
+                body.addView(spacer(6))
+                body.addView(
+                    tv(
+                        "آخر تحديث لموقع المندوب: ${formatTime(order.courierUpdatedAt)}",
+                        12f, Design.MUTED
+                    )
+                )
+            }
+        }
+
+        // بيانات المندوب عند إسناده
+        if (order.hasCourier) {
+            val courierCard = cardBox(Design.GOLD_SOFT)
+            courierCard.addView(tv("المندوب", 16f, Design.GREEN_DEEP, bold = true))
+            if (order.courierName.isNotBlank()) {
+                courierCard.addView(tv(order.courierName, 15f, Design.INK, bold = true))
+            }
+            if (order.courierPhone.isNotBlank()) {
+                courierCard.addView(tv("الهاتف: ${order.courierPhone}", 13f, Design.MUTED))
+            }
+            if (order.courierArrivedAt > 0L) {
+                courierCard.addView(
+                    tv("وصل إليك: ${formatDate(order.courierArrivedAt)}", 13f, Design.GREEN, bold = true)
+                )
+            }
+            body.addView(courierCard, fullWidth(courierCard, topMarginDp = 12))
+        }
+
+        // بيانات مقدم الخدمة
+        if (order.providerName.isNotBlank() || order.providerPhone.isNotBlank()) {
+            val providerCard = cardBox()
+            providerCard.addView(tv("مقدم الخدمة", 16f, Design.GREEN_DEEP, bold = true))
+            val typeLabel = if (order.providerType.isNotBlank()) {
+                ProviderType.fromServer(order.providerType).label
+            } else {
+                ""
+            }
+            val nameLine = listOf(order.providerName, typeLabel)
+                .filter { it.isNotBlank() }.joinToString(" • ")
+            if (nameLine.isNotBlank()) {
+                providerCard.addView(tv(nameLine, 15f, Design.INK, bold = true))
+            }
+            val place = listOf(order.providerDistrict, order.providerAddress)
+                .filter { it.isNotBlank() }.joinToString(" — ")
+            if (place.isNotBlank()) {
+                providerCard.addView(tv(place, 13f, Design.MUTED))
+            }
+            if (order.providerPhone.isNotBlank()) {
+                providerCard.addView(tv("الهاتف: ${order.providerPhone}", 13f, Design.MUTED))
+            }
+            body.addView(providerCard, fullWidth(providerCard, topMarginDp = 12))
+        }
+
+        // تفاصيل الأصناف والإجمالي
         val linesCard = cardBox()
         linesCard.addView(tv("تفاصيل الطلب", 16f, Design.GREEN_DEEP, bold = true))
+        if (order.lines.isEmpty() && order.itemsText.isNotBlank()) {
+            linesCard.addView(tv(order.itemsText, 14f, Design.INK))
+        }
         order.lines.forEach { line ->
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1717,14 +2473,29 @@ class MainActivity : Activity() {
                 tv("${line.name} × ${line.quantity}", 14f, Design.INK),
                 LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             )
-            row.addView(tv(Pricing.formatSdg(line.lineTotal), 14f, Design.MUTED))
+            if (line.unitPrice > 0L) {
+                row.addView(tv(Pricing.formatSdg(line.lineTotal), 14f, Design.MUTED))
+            }
+            linesCard.addView(row)
+        }
+        if (order.subtotal > 0L) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
+                setPadding(0, dp(4), 0, 0)
+            }
+            row.addView(
+                tv("المجموع الفرعي", 14f, Design.MUTED),
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            row.addView(tv(Pricing.formatSdg(order.subtotal), 14f, Design.MUTED))
             linesCard.addView(row)
         }
         if (order.deliveryFee > 0) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutDirection = View.LAYOUT_DIRECTION_RTL
-                setPadding(0, dp(4), 0, dp(4))
+                setPadding(0, dp(4), 0, 0)
             }
             row.addView(
                 tv("رسوم التوصيل", 14f, Design.MUTED),
@@ -1745,8 +2516,14 @@ class MainActivity : Activity() {
         totalRow.addView(tv(Pricing.formatSdg(order.total), 15f, Design.GREEN_DEEP, bold = true))
         linesCard.addView(totalRow)
         linesCard.addView(spacer(8))
-        linesCard.addView(tv("العنوان: ${order.address}", 13f, Design.MUTED))
-        linesCard.addView(tv("الهاتف: ${order.phone}", 13f, Design.MUTED))
+        val customerPlace = listOf(order.customerDistrict, order.address)
+            .filter { it.isNotBlank() }.distinct().joinToString(" — ")
+        if (customerPlace.isNotBlank()) {
+            linesCard.addView(tv("عنوان التوصيل: $customerPlace", 13f, Design.MUTED))
+        }
+        if (order.phone.isNotBlank()) {
+            linesCard.addView(tv("الهاتف: ${order.phone}", 13f, Design.MUTED))
+        }
         if (order.notes.isNotBlank()) {
             linesCard.addView(tv("ملاحظات: ${order.notes}", 13f, Design.MUTED))
         }
@@ -1758,19 +2535,29 @@ class MainActivity : Activity() {
         )
         body.addView(linesCard, fullWidth(linesCard, topMarginDp = 12))
 
+        // الإلغاء في مرحلة الانتظار فقط
         if (order.canCancel()) {
             val cancelButton = btn("إلغاء الطلب", Design.BtnStyle.DANGER) {
                 confirm("إلغاء الطلب", "متأكد من إلغاء طلبك من ${order.title}؟") {
+                    val now = System.currentTimeMillis()
                     order.status = OrderStatus.CANCELLED
+                    order.cancelledAt = now
+                    order.cancelReason = "ألغاه العميل من التطبيق"
+                    order.updatedAt = now
                     local.saveOrders(orders)
                     if (settings.isSignedIn && order.serverId.isNotBlank()) {
+                        val serverId = order.serverId
                         runAsync({
                             FirebaseClient(settings)
-                                .updateOrderStatus(order.serverId, OrderStatus.CANCELLED.name)
+                                .cancelOrder(serverId, order.cancelReason)
                             local.saveSettings(settings)
                             null
                         }) { error ->
-                            if (error != null) toast("أُلغي على الجهاز، وسيُحدَّث حسابك عند عودة الاتصال.")
+                            if (error != null) {
+                                // ربما قبله المقدم للتو؛ نزامن الحقيقة من الخادم.
+                                toast("تعذر الإلغاء الآن، جارٍ تحديث حالة طلبك…")
+                                refreshSingleOrder(serverId, showResult = false)
+                            }
                         }
                     }
                     toast("تم إلغاء الطلب.")
@@ -1781,12 +2568,16 @@ class MainActivity : Activity() {
         } else if (status != OrderStatus.CANCELLED && status != OrderStatus.DELIVERED) {
             body.addView(spacer(10))
             body.addView(
-                tv("بدأ تحضير طلبك، فلا يمكن إلغاؤه من التطبيق. للضرورة اتصل بنا.", 13f, Design.MUTED)
-                    .apply { gravity = Gravity.CENTER }
+                tv(
+                    "بدأ تنفيذ طلبك، فلا يمكن إلغاؤه من التطبيق. للضرورة تواصل مع المقدم.",
+                    13f, Design.MUTED
+                ).apply { gravity = Gravity.CENTER }
             )
         }
 
         page.addView(scrollPage(body))
+        // تحديث حي كل 15 ثانية ما دامت شاشة التتبع مفتوحة.
+        startTrackingAutoRefresh(order)
         return page
     }
 
@@ -1949,7 +2740,7 @@ class MainActivity : Activity() {
             setPadding(dp(12), 0, 0, 0)
         }
         aboutTexts.addView(tv("خدماتنا — تطبيق خدمات سوداني", 15f, Design.INK, bold = true))
-        aboutTexts.addView(tv("الإصدار 1.1.0", 12f, Design.MUTED))
+        aboutTexts.addView(tv("الإصدار 1.2.0", 12f, Design.MUTED))
         aboutRow.addView(
             aboutTexts,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -2018,6 +2809,11 @@ class MainActivity : Activity() {
         local.saveSettings(settings)
         memberStatus = MemberStatus.UNKNOWN
         memberDeleted = false
+        // المقدمون الحقيقيون للمسجلين فقط؛ بعد الخروج تعود التجريبية.
+        providers = emptyList()
+        providerProducts = emptyList()
+        providersLoadAttempted = false
+        stopTrackingAutoRefresh()
         toast("تم تسجيل الخروج. طلباتك على الجهاز باقية.")
         replaceRoot(Tab.ACCOUNT) { accountScreen() }
     }
@@ -2064,6 +2860,9 @@ class MainActivity : Activity() {
                 ) {
                     toast("حسابك يعمل من جديد، أهلًا بيك.")
                 }
+                if (!memberDeleted && !MemberLogic.isFrozen(memberStatus)) {
+                    loadProviders()
+                }
                 refresh()
             } else if (showResult) {
                 toast(error)
@@ -2101,6 +2900,7 @@ class MainActivity : Activity() {
                     if (error == null) {
                         if (!memberDeleted && !MemberLogic.isFrozen(memberStatus)) {
                             toast("أهلًا بيك، تم تسجيل الدخول.")
+                            loadProviders(force = true)
                         }
                         refresh()
                     } else {

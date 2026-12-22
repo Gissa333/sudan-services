@@ -21,7 +21,9 @@ class LocalStore(context: Context) {
         name = prefs.getString("profile_name", "") ?: "",
         phone = prefs.getString("profile_phone", "") ?: "",
         area = prefs.getString("profile_area", "") ?: "",
-        address = prefs.getString("profile_address", "") ?: ""
+        address = prefs.getString("profile_address", "") ?: "",
+        latitude = prefs.getString("profile_lat", "0")?.toDoubleOrNull() ?: 0.0,
+        longitude = prefs.getString("profile_lng", "0")?.toDoubleOrNull() ?: 0.0
     )
 
     fun saveProfile(profile: Profile) {
@@ -30,6 +32,8 @@ class LocalStore(context: Context) {
             .putString("profile_phone", profile.phone)
             .putString("profile_area", profile.area)
             .putString("profile_address", profile.address)
+            .putString("profile_lat", profile.latitude.toString())
+            .putString("profile_lng", profile.longitude.toString())
             .apply()
     }
 
@@ -140,8 +144,37 @@ class LocalStore(context: Context) {
                 .put("phone", order.phone)
                 .put("notes", order.notes)
                 .put("createdAt", order.createdAt)
-                .put("status", order.status.name)
+                .put("status", order.status.serverValue)
                 .put("serverId", order.serverId)
+                .put("customerName", order.customerName)
+                .put("customerDistrict", order.customerDistrict)
+                .put("customerLat", order.customerLat)
+                .put("customerLng", order.customerLng)
+                .put("providerId", order.providerId)
+                .put("providerName", order.providerName)
+                .put("providerType", order.providerType)
+                .put("providerDistrict", order.providerDistrict)
+                .put("providerAddress", order.providerAddress)
+                .put("providerPhone", order.providerPhone)
+                .put("providerLat", order.providerLat)
+                .put("providerLng", order.providerLng)
+                .put("itemsText", order.itemsText)
+                .put("updatedAt", order.updatedAt)
+                .put("acceptedAt", order.acceptedAt)
+                .put("preparingAt", order.preparingAt)
+                .put("readyAt", order.readyAt)
+                .put("pickedUpAt", order.pickedUpAt)
+                .put("onTheWayAt", order.onTheWayAt)
+                .put("deliveredAt", order.deliveredAt)
+                .put("cancelledAt", order.cancelledAt)
+                .put("cancelReason", order.cancelReason)
+                .put("courierId", order.courierId)
+                .put("courierName", order.courierName)
+                .put("courierPhone", order.courierPhone)
+                .put("courierLat", order.courierLat)
+                .put("courierLng", order.courierLng)
+                .put("courierUpdatedAt", order.courierUpdatedAt)
+                .put("courierArrivedAt", order.courierArrivedAt)
         }
 
         fun orderFromJson(json: JSONObject): Order? {
@@ -171,8 +204,38 @@ class LocalStore(context: Context) {
                     phone = json.optString("phone"),
                     notes = json.optString("notes"),
                     createdAt = json.optLong("createdAt"),
-                    status = OrderStatus.fromName(json.optString("status")),
-                    serverId = json.optString("serverId")
+                    // fromServer يحوّل الحالات القديمة REVIEW وغيرها أيضًا.
+                    status = OrderStatus.fromServer(json.optString("status")),
+                    serverId = json.optString("serverId"),
+                    customerName = json.optString("customerName"),
+                    customerDistrict = json.optString("customerDistrict"),
+                    customerLat = json.optDouble("customerLat", 0.0),
+                    customerLng = json.optDouble("customerLng", 0.0),
+                    providerId = json.optString("providerId"),
+                    providerName = json.optString("providerName"),
+                    providerType = json.optString("providerType"),
+                    providerDistrict = json.optString("providerDistrict"),
+                    providerAddress = json.optString("providerAddress"),
+                    providerPhone = json.optString("providerPhone"),
+                    providerLat = json.optDouble("providerLat", 0.0),
+                    providerLng = json.optDouble("providerLng", 0.0),
+                    itemsText = json.optString("itemsText"),
+                    updatedAt = json.optLong("updatedAt"),
+                    acceptedAt = json.optLong("acceptedAt"),
+                    preparingAt = json.optLong("preparingAt"),
+                    readyAt = json.optLong("readyAt"),
+                    pickedUpAt = json.optLong("pickedUpAt"),
+                    onTheWayAt = json.optLong("onTheWayAt"),
+                    deliveredAt = json.optLong("deliveredAt"),
+                    cancelledAt = json.optLong("cancelledAt"),
+                    cancelReason = json.optString("cancelReason"),
+                    courierId = json.optString("courierId"),
+                    courierName = json.optString("courierName"),
+                    courierPhone = json.optString("courierPhone"),
+                    courierLat = json.optDouble("courierLat", 0.0),
+                    courierLng = json.optDouble("courierLng", 0.0),
+                    courierUpdatedAt = json.optLong("courierUpdatedAt"),
+                    courierArrivedAt = json.optLong("courierArrivedAt")
                 )
             } catch (e: Exception) {
                 null

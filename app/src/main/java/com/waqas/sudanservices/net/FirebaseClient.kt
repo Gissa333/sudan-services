@@ -5,6 +5,8 @@ import com.waqas.sudanservices.data.MemberLogic
 import com.waqas.sudanservices.data.MemberStatus
 import com.waqas.sudanservices.data.Order
 import com.waqas.sudanservices.data.Profile
+import com.waqas.sudanservices.data.Provider
+import com.waqas.sudanservices.data.ProviderProduct
 import com.waqas.sudanservices.data.SchoolBooking
 import com.waqas.sudanservices.data.ServerSettings
 import org.json.JSONArray
@@ -109,10 +111,52 @@ class FirebaseClient(private val settings: ServerSettings) {
         }.sortedByDescending { it.createdAt }
     }
 
-    /** يحدّث حالة طلب (إلغاء مثلًا). */
-    fun updateOrderStatus(serverId: String, status: String) {
+    /** يلغي العميل طلبه في مرحلة الانتظار فقط، بحقول الإلغاء وحدها. */
+    fun cancelOrder(serverId: String, reason: String) {
         ensureFreshToken()
-        patchDocument("orders", serverId, mapOf("status" to status))
+        patchDocument(
+            "orders", serverId,
+            FirestoreJson.orderCancelPatch(System.currentTimeMillis(), reason)
+        )
+    }
+
+    /** يجلب طلبًا واحدًا بكل حقوله الجديدة لتحديث شاشة التتبع. */
+    fun fetchOrder(serverId: String): Order {
+        ensureFreshToken()
+        val url = "${documentsBase()}/orders/${enc(serverId)}"
+        // GET بلا جسم: كتابة جسم مع GET تقلبه POST في HttpURLConnection.
+        val raw = requestRaw("GET", url, "", settings.idToken)
+        val response = try {
+            JSONObject(raw)
+        } catch (e: Exception) {
+            throw FirebaseException("تعذر إتمام العملية، حاول لاحقًا.")
+        }
+        val fields = FirestoreJson.decodeFields(
+            response.optJSONObject("fields") ?: JSONObject()
+        )
+        return FirestoreJson.orderFromFields(fields, serverId)
+    }
+
+    // ---------- مقدمو الخدمة الحقيقيون وأصنافهم ----------
+
+    /**
+     * يقرأ مقدمي الخدمة وأصنافهم من الخادم. القواعد تتطلب عضوًا
+     * مسجلًا، لذا لا تُستدعى إلا بعد تسجيل الدخول. الأصناف غير
+     * المتاحة تُصفّى عند العرض، والمقدمون المفتوحون أولًا.
+     */
+    fun fetchProvidersAndProducts(): Pair<List<Provider>, List<ProviderProduct>> {
+        ensureFreshToken()
+        val providers = queryCollection("providers", limit = 100)
+            .map { (id, fields) -> FirestoreJson.providerFromFields(fields, id) }
+            .filter { it.name.isNotBlank() }
+            .sortedWith(
+                compareByDescending<Provider> { it.open }
+                    .thenBy { it.name }
+            )
+        val products = queryCollection("products", limit = 500)
+            .map { (id, fields) -> FirestoreJson.productFromFields(fields, id) }
+            .filter { it.name.isNotBlank() && it.providerId.isNotBlank() }
+        return providers to products
     }
 
     // ---------- حجوزات ترحيل المدارس ----------
@@ -163,6 +207,9 @@ class FirebaseClient(private val settings: ServerSettings) {
                 name = profile.name.ifBlank { existing.name },
                 phone = profile.phone.ifBlank { existing.phone },
                 district = profile.area.ifBlank { existing.district },
+                // المزامنة من تطبيق العميل تثبّت نوع الحساب customer
+                // دون مساس بالحالة أو الدور.
+                accountType = Member.ACCOUNT_CUSTOMER,
                 lastLoginAt = now
             )
         }
@@ -180,6 +227,7 @@ class FirebaseClient(private val settings: ServerSettings) {
             district = profile.area,
             status = MemberStatus.ACTIVE,
             role = Member.ROLE_MEMBER,
+            accountType = Member.ACCOUNT_CUSTOMER,
             createdAt = now,
             lastLoginAt = now
         )
@@ -249,9 +297,18 @@ class FirebaseClient(private val settings: ServerSettings) {
     }
 
     /** استعلام runQuery مقيد بـ ownerId حتى توافق قواعد الأمان. */
-    private fun queryOwnDocuments(collection: String): List<Pair<String, Map<String, Any?>>> {
+    private fun queryOwnDocuments(collection: String): List<Pair<String, Map<String, Any?>>> =
+        runQuery(FirestoreJson.ownerQueryBody(collection, settings.uid))
+
+    /** استعلام مجموعة يقرأها كل مسجل دخول (providers وproducts). */
+    private fun queryCollection(
+        collection: String,
+        limit: Int
+    ): List<Pair<String, Map<String, Any?>>> =
+        runQuery(FirestoreJson.collectionQueryBody(collection, limit))
+
+    private fun runQuery(body: JSONObject): List<Pair<String, Map<String, Any?>>> {
         val url = "${documentsBase()}:runQuery"
-        val body = FirestoreJson.ownerQueryBody(collection, settings.uid)
         val raw = requestRaw("POST", url, body.toString(), settings.idToken)
         val result = mutableListOf<Pair<String, Map<String, Any?>>>()
         try {
@@ -326,12 +383,12 @@ class FirebaseClient(private val settings: ServerSettings) {
                 if (!bearer.isNullOrBlank()) {
                     setRequestProperty("Authorization", "Bearer $bearer")
                 }
-                if (body != null) {
+                if (!body.isNullOrEmpty()) {
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 }
             }
-            if (body != null) {
+            if (!body.isNullOrEmpty()) {
                 OutputStreamWriter(connection.outputStream, StandardCharsets.UTF_8).use { writer ->
                     writer.write(body)
                 }

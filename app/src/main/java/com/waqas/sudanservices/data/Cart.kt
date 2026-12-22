@@ -17,11 +17,15 @@ class Cart {
     val itemCount: Int get() = items.values.sumOf { it.quantity }
     val subtotal: Long get() = items.values.sumOf { it.lineTotal }
 
-    /** رسوم التوصيل: مجانية عند بلوغ حد الإعفاء. */
+    /**
+     * رسوم التوصيل. عند مقدم خدمة حقيقي رسمه كما حدده هو دائمًا،
+     * بلا إعفاء؛ وفي المتاجر التجريبية مجانية عند بلوغ حد الإعفاء.
+     */
     val deliveryFee: Long
         get() {
             val s = store ?: return 0L
             if (items.isEmpty()) return 0L
+            if (s.isRealProvider) return s.deliveryFee
             return if (subtotal >= FREE_DELIVERY_THRESHOLD) 0L else s.deliveryFee
         }
 
