@@ -299,10 +299,11 @@ class UnifiedModelTest {
     fun cancelPatchWritesOnlyCancelFields() {
         val patch = FirestoreJson.orderCancelPatch(1_700_000_000_000L, "ألغاه العميل")
         assertEquals(
-            setOf("status", "cancelledAt", "cancelReason", "updatedAt"),
+            setOf("status", "protocolStage", "cancelledAt", "cancelReason", "updatedAt"),
             patch.keys
         )
         assertEquals("cancelled", patch["status"])
+        assertEquals("cancelled", patch["protocolStage"])
     }
 
     @Test

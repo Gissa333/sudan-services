@@ -3604,6 +3604,7 @@ class MainActivity : Activity() {
         }
 
         // بيانات السائق/المندوب عند إسناده
+        val isSchool = section == ProtocolServiceType.SCHOOL_TRANSPORT
         if (order.hasCourier || order.driverName.isNotBlank()) {
             val courierCard = cardBox(Design.GOLD_SOFT)
             courierCard.addView(
@@ -3629,7 +3630,6 @@ class MainActivity : Activity() {
 
         // صورتا إثبات الاستلام والتسليم كما كتبهما المندوب في الطلب،
         // مع وقت كل صورة ولمس للتكبير؛ تظهر كل واحدة عند وجودها فقط
-        val isSchool = section == ProtocolServiceType.SCHOOL_TRANSPORT
         val pickupProof = proofPhotoBlock(
             if (isSchool) "صورة ركوب الطالب" else "صورة إثبات الاستلام",
             order.pickupPhoto, order.pickupPhotoAt
