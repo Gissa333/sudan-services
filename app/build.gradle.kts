@@ -54,23 +54,13 @@ android {
 }
 
 
-val notificationToneB64File = file("notification_tone.wav.b64")
-val notificationToneResDirFile = file("build/generated/notificationTone/res")
-tasks.register("generateNotificationTone") {
-    inputs.file(notificationToneB64File)
-    outputs.dir(notificationToneResDirFile)
-    doLast {
-        val bytes = java.util.Base64.getMimeDecoder()
-            .decode(notificationToneB64File.readText())
-        val out = java.io.File(
-            notificationToneResDirFile, "raw/notification_tone.wav"
-        )
-        out.parentFile.mkdirs()
-        out.writeBytes(bytes)
-    }
-}
-tasks.configureEach {
-    if (name != "generateNotificationTone") {
-        dependsOn("generateNotificationTone")
-    }
+
+run {
+    val toneBytes = java.util.Base64.getMimeDecoder()
+        .decode(file("notification_tone.wav.b64").readText())
+    val toneOut = file(
+        "build/generated/notificationTone/res/raw/notification_tone.wav"
+    )
+    toneOut.parentFile.mkdirs()
+    toneOut.writeBytes(toneBytes)
 }
