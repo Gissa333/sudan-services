@@ -53,18 +53,24 @@ android {
     }
 }
 
-val notificationToneResDir =
-    layout.buildDirectory.dir("generated/notificationTone/res")
-val generateNotificationTone by tasks.registering {
-    val toneB64 = layout.projectDirectory.file("notification_tone.wav.b64")
-    inputs.file(toneB64)
-    outputs.dir(notificationToneResDir)
+
+val notificationToneB64File = file("notification_tone.wav.b64")
+val notificationToneResDirFile = file("build/generated/notificationTone/res")
+tasks.register("generateNotificationTone") {
+    inputs.file(notificationToneB64File)
+    outputs.dir(notificationToneResDirFile)
     doLast {
         val bytes = java.util.Base64.getMimeDecoder()
-            .decode(toneB64.asFile.readText())
-        val out = notificationToneResDir.get()
-            .file("raw/notification_tone.wav").asFile
+            .decode(notificationToneB64File.readText())
+        val out = java.io.File(
+            notificationToneResDirFile, "raw/notification_tone.wav"
+        )
         out.parentFile.mkdirs()
         out.writeBytes(bytes)
+    }
+}
+tasks.configureEach {
+    if (name.endsWith("Resources") || name == "preBuild") {
+        dependsOn("generateNotificationTone")
     }
 }
