@@ -70,7 +70,7 @@ tasks.register("generateNotificationTone") {
     }
 }
 tasks.configureEach {
-    if (name.endsWith("Resources") || name == "preBuild") {
+    if (name != "generateNotificationTone") {
         dependsOn("generateNotificationTone")
     }
 }
