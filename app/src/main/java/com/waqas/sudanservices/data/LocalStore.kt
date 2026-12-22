@@ -75,6 +75,20 @@ class LocalStore(context: Context) {
         }
     }
 
+    // ---------- إشعارات الطلبات الاختيارية ----------
+
+    /**
+     * هل فعّل العميل إشعارات الطلبات من شاشة حسابي؟ اختيارية
+     * ومطفأة افتراضيًا حتى يفعّلها بنفسه؛ تُحفظ على الجهاز
+     * ويحترمها التطبيق في كل تحديث حي.
+     */
+    fun loadNotificationsEnabled(): Boolean =
+        prefs.getBoolean("order_notifications_enabled", false)
+
+    fun saveNotificationsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("order_notifications_enabled", enabled).apply()
+    }
+
     // ---------- الطلبات ----------
 
     fun loadOrders(): MutableList<Order> {

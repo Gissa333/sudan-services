@@ -290,6 +290,39 @@ object OrderLogic {
         }
         return hash
     }
+
+    /**
+     * بصمة شاشة تتبع طلب واحد كما تُعرض: الحالة وطوابع المراحل
+     * والمندوب وموقعه الحي ووقت وصوله وصورتا الإثبات (طول
+     * بياناتهما ووقتاهما، لا النص كاملًا فهو ضخم) وسبب الإلغاء.
+     * نبضة الإبقاء حيًا كل 3 ثوانٍ لا تعيد رسم شاشة التتبع إلا
+     * إن تغيرت هذه البصمة فعليًا فلا وميض ولا قطع تمرير.
+     */
+    fun detailFingerprint(order: Order): Int {
+        var hash = 17
+        hash = 31 * hash + order.serverId.hashCode()
+        hash = 31 * hash + order.effectiveStatus().hashCode()
+        hash = 31 * hash + order.acceptedAt.hashCode()
+        hash = 31 * hash + order.preparingAt.hashCode()
+        hash = 31 * hash + order.readyAt.hashCode()
+        hash = 31 * hash + order.pickedUpAt.hashCode()
+        hash = 31 * hash + order.onTheWayAt.hashCode()
+        hash = 31 * hash + order.deliveredAt.hashCode()
+        hash = 31 * hash + order.cancelledAt.hashCode()
+        hash = 31 * hash + order.cancelReason.hashCode()
+        hash = 31 * hash + order.courierId.hashCode()
+        hash = 31 * hash + order.courierName.hashCode()
+        hash = 31 * hash + order.courierPhone.hashCode()
+        hash = 31 * hash + order.courierLat.hashCode()
+        hash = 31 * hash + order.courierLng.hashCode()
+        hash = 31 * hash + order.courierUpdatedAt.hashCode()
+        hash = 31 * hash + order.courierArrivedAt.hashCode()
+        hash = 31 * hash + order.pickupPhoto.length
+        hash = 31 * hash + order.pickupPhotoAt.hashCode()
+        hash = 31 * hash + order.deliveryPhoto.length
+        hash = 31 * hash + order.deliveryPhotoAt.hashCode()
+        return hash
+    }
 }
 
 enum class SchoolPlan(val label: String) {

@@ -7,6 +7,9 @@
     <!-- موقع العميل عند الطلب من مقدم خدمة، بإذنه وقت الاستعمال. -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- إشعارات الطلبات الاختيارية؛ إذن وقت تشغيل على أندرويد 13+
+         يُطلب عند تفعيل العميل لها من شاشة حسابي فقط. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-feature
         android:name="android.hardware.location"
         android:required="false" />
@@ -21,6 +24,7 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:screenOrientation="portrait">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

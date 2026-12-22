@@ -17,7 +17,7 @@ import org.junit.Test
 
 /**
  * اختبارات قرار إعادة تحميل كتالوج المقدمين والأصناف وبصماته،
- * وبصمة قائمة «طلباتي» لنبضة الإبقاء حيًا كل 15 ثانية.
+ * وبصمة قائمة «طلباتي» لنبضة الإبقاء حيًا كل 3 ثوانٍ.
  */
 class CatalogRefreshTest {
 
@@ -32,32 +32,34 @@ class CatalogRefreshTest {
     }
 
     @Test
-    fun recentSuccessThrottlesEvenWhenForced() {
-        // حد 10 ثوانٍ: أقصر من نبضة 15 ثانية فلا يخنقها،
-        // ويمنع التكرار عند تقارب المحفزات.
+    fun forcedPulseBypassesIntervalButScreenEntryIsThrottled() {
+        // نبضة الإبقاء حيًا كل 3 ثوانٍ قسرية فلا يخنقها حد
+        // الفاصل؛ دخول الشاشات العادي مخنوق بحد 10 ثوانٍ من
+        // آخر نجاح حتى لا تتكرر الجلبات عند تقارب المحفزات.
         val last = 100_000L
+        assertTrue(
+            CatalogRefreshLogic.shouldLoad(
+                nowMillis = last + 3_000L, lastSuccessAtMillis = last,
+                force = true, inFlight = false
+            )
+        )
         assertFalse(
             CatalogRefreshLogic.shouldLoad(
                 nowMillis = last + 9_999L, lastSuccessAtMillis = last,
-                force = true, inFlight = false
+                force = false, inFlight = false
             )
         )
         assertTrue(
             CatalogRefreshLogic.shouldLoad(
                 nowMillis = last + 10_000L, lastSuccessAtMillis = last,
-                force = true, inFlight = false
-            )
-        )
-        assertTrue(
-            CatalogRefreshLogic.shouldLoad(
-                nowMillis = last + 15_000L, lastSuccessAtMillis = last,
-                force = true, inFlight = false
+                force = false, inFlight = false
             )
         )
     }
 
     @Test
     fun inFlightLoadIsNeverDuplicated() {
+        // حتى النبضة القسرية لا تبدأ تحميلًا متزامنًا.
         assertFalse(
             CatalogRefreshLogic.shouldLoad(
                 nowMillis = 1_000_000L, lastSuccessAtMillis = 0L,
