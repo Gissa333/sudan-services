@@ -52,3 +52,22 @@ android {
         }
     }
 }
+
+val notificationToneResDir =
+    layout.buildDirectory.dir("generated/notificationTone/res")
+val generateNotificationTone by tasks.registering {
+    val toneB64 = layout.projectDirectory.file("notification_tone.wav.b64")
+    inputs.file(toneB64)
+    outputs.dir(notificationToneResDir)
+    doLast {
+        val bytes = java.util.Base64.getMimeDecoder()
+            .decode(toneB64.asFile.readText())
+        val out = notificationToneResDir.get()
+            .file("raw/notification_tone.wav").asFile
+        out.parentFile.mkdirs()
+        out.writeBytes(bytes)
+    }
+}
+tasks.matching {
+    it.name.endsWith("Resources") || it.name == "preBuild"
+}.configureEach { dependsOn(generateNotificationTone) }
