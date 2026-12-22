@@ -24,6 +24,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.text.InputType
 import android.util.Base64
 import android.view.Gravity
@@ -41,7 +42,9 @@ import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import com.waqas.sudanservices.data.AgreementType
 import com.waqas.sudanservices.data.Cart
+import com.waqas.sudanservices.data.ClientProtocolAction
 import com.waqas.sudanservices.data.CatalogRefreshLogic
 import com.waqas.sudanservices.data.Catalog
 import com.waqas.sudanservices.data.GeoPoint
@@ -55,6 +58,8 @@ import com.waqas.sudanservices.data.OrderEventLogic
 import com.waqas.sudanservices.data.OrderLogic
 import com.waqas.sudanservices.data.OrderStatus
 import com.waqas.sudanservices.data.Pricing
+import com.waqas.sudanservices.data.ProtocolServiceType
+import com.waqas.sudanservices.data.ProtocolStage
 import com.waqas.sudanservices.data.Profile
 import com.waqas.sudanservices.data.Provider
 import com.waqas.sudanservices.data.ProviderProduct
@@ -62,6 +67,7 @@ import com.waqas.sudanservices.data.ProviderType
 import com.waqas.sudanservices.data.SchoolBooking
 import com.waqas.sudanservices.data.SchoolPlan
 import com.waqas.sudanservices.data.ServerSettings
+import com.waqas.sudanservices.data.ServiceProtocolLogic
 import com.waqas.sudanservices.data.ServiceType
 import com.waqas.sudanservices.data.Store
 import com.waqas.sudanservices.data.TripDirection
@@ -73,6 +79,7 @@ import com.waqas.sudanservices.ui.IconDrawable
 import com.waqas.sudanservices.ui.IconType
 import com.waqas.sudanservices.ui.MapMarker
 import com.waqas.sudanservices.ui.MapMarkerKind
+import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -128,6 +135,10 @@ class MainActivity : Activity() {
     private val bannerQueue = mutableListOf<Pair<String, String>>()
     private var bannerShowing: Boolean = false
     private var bannerDismissRunnable: Runnable? = null
+    /** مصفاة قسم «طلباتي» الحالية؛ null تعني كل الأقسام مجمعة. */
+    private var ordersSectionFilter: ProtocolServiceType? = null
+    /** رد صورة روشتة ملتقطة بالكاميرا لنموذج الصيدلية المفتوح. */
+    private var pendingPrescriptionCapture: ((String) -> Unit)? = null
     /** رد ملء موقع العميل بعد منح إذن الموقع. */
     private var pendingLocationFill: ((GeoPoint?) -> Unit)? = null
     private var locationListener: LocationListener? = null
@@ -233,6 +244,76 @@ class MainActivity : Activity() {
         }
     }
 
+    /** نتيجة كاميرا الروشتة: صورة مصغرة من تطبيق الكاميرا نفسه. */
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != PRESCRIPTION_CAMERA_REQUEST_CODE) return
+        val callback = pendingPrescriptionCapture
+        pendingPrescriptionCapture = null
+        if (resultCode != RESULT_OK) {
+            callback?.invoke("")
+            return
+        }
+        @Suppress("DEPRECATION")
+        val bitmap = data?.extras?.get("data") as? Bitmap
+        val encoded = bitmap?.let { compressPrescriptionPhoto(it) } ?: ""
+        if (encoded.isBlank()) {
+            toast("تعذر التقاط صورة الروشتة، جرّب مرة أخرى.")
+        }
+        callback?.invoke(encoded)
+    }
+
+    /**
+     * يفتح كاميرا الجهاز لتصوير الروشتة دون إذن كاميرا خاص
+     * (تفويض لتطبيق الكاميرا يعمل على minSdk 24)، ويعيد Base64
+     * مضغوطة أو فارغة عند الإلغاء/التعذر.
+     */
+    private fun capturePrescriptionPhoto(callback: (String) -> Unit) {
+        val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+        if (intent.resolveActivity(packageManager) == null) {
+            toast("لا يوجد تطبيق كاميرا على هذا الجهاز.")
+            callback("")
+            return
+        }
+        pendingPrescriptionCapture = callback
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, PRESCRIPTION_CAMERA_REQUEST_CODE)
+        } catch (e: Exception) {
+            pendingPrescriptionCapture = null
+            toast("تعذر فتح الكاميرا، جرّب مرة أخرى.")
+            callback("")
+        }
+    }
+
+    /**
+     * يضغط صورة الروشتة JPEG ويصغّرها تدريجيًا حتى لا تتجاوز
+     * 300KB قبل Base64، كما يشترط النموذج الموحد حرفيًا.
+     */
+    private fun compressPrescriptionPhoto(source: Bitmap): String {
+        var bitmap = source
+        repeat(8) {
+            var quality = 85
+            while (quality >= 35) {
+                val stream = ByteArrayOutputStream()
+                bitmap.compress(Bitmap.CompressFormat.JPEG, quality, stream)
+                val bytes = stream.toByteArray()
+                if (bytes.size <= ServiceProtocolLogic.MAX_PRESCRIPTION_BYTES) {
+                    return Base64.encodeToString(bytes, Base64.NO_WRAP)
+                }
+                quality -= 10
+            }
+            val nextWidth = (bitmap.width * 3 / 4).coerceAtLeast(1)
+            val nextHeight = (bitmap.height * 3 / 4).coerceAtLeast(1)
+            if (nextWidth == bitmap.width && nextHeight == bitmap.height) {
+                return ""
+            }
+            bitmap = Bitmap.createScaledBitmap(bitmap, nextWidth, nextHeight, true)
+        }
+        return ""
+    }
+
     /**
      * نبضة إبقاء حيًا كل 3 ثوانٍ أثناء الواجهة: عمل شبكة واحد
      * متسلسل لكل نبضة يحدّث كتالوج المقدمين والأصناف دائمًا،
@@ -312,7 +393,7 @@ class MainActivity : Activity() {
         providers = fresh.first
         providerProducts = fresh.second
         if (changed && screenKind in listOf(
-                "home", "storeList", "search", "storeDetail"
+                "home", "storeList", "search", "storeDetail", "section"
             )
         ) {
             refresh()
@@ -338,7 +419,7 @@ class MainActivity : Activity() {
         detectAndNotifyOrderEvents(previous)
         if (showResult) toast("تم تحديث طلباتك.")
         when {
-            screenKind == "orders" &&
+            screenKind in listOf("orders", "storeList", "section") &&
                 OrderLogic.listFingerprint(orders) != listBefore -> refresh()
             screenKind == "orderDetail" &&
                 detailFingerprintOfOpenOrder(orders) != detailBefore -> refresh()
@@ -643,7 +724,7 @@ class MainActivity : Activity() {
                 when (tab) {
                     Tab.HOME -> replaceRoot(Tab.HOME) { homeScreen() }
                     Tab.ORDERS -> replaceRoot(Tab.ORDERS) { ordersScreen() }
-                    Tab.SCHOOL -> replaceRoot(Tab.SCHOOL) { schoolScreen() }
+                    Tab.SCHOOL -> replaceRoot(Tab.SCHOOL) { sectionScreen(ProtocolServiceType.SCHOOL_TRANSPORT) }
                     Tab.ACCOUNT -> replaceRoot(Tab.ACCOUNT) { accountScreen() }
                 }
             }
@@ -875,18 +956,24 @@ class MainActivity : Activity() {
     private fun formatDate(millis: Long): String =
         SimpleDateFormat("yyyy/MM/dd — HH:mm", Locale.US).format(Date(millis))
 
-    private fun statusChip(status: OrderStatus): TextView {
-        val (bg, fg) = when (status) {
-            OrderStatus.PENDING -> Design.GOLD_SOFT to Design.GOLD_DEEP
-            OrderStatus.ACCEPTED -> Design.SKY_SOFT to Design.SKY
-            OrderStatus.PREPARING -> Design.SKY_SOFT to Design.SKY
-            OrderStatus.READY -> Design.GOLD_SOFT to Design.GOLD_DEEP
-            OrderStatus.PICKED_UP -> Design.VIOLET_SOFT to Design.VIOLET
-            OrderStatus.ON_THE_WAY -> Design.VIOLET_SOFT to Design.VIOLET
-            OrderStatus.DELIVERED -> Design.GREEN_SOFT to Design.GREEN
-            OrderStatus.CANCELLED -> Design.RED_SOFT to Design.RED
+    /** شارة مرحلة بروتوكول القسم بلون يناسب انتظار القرار/التقدم. */
+    private fun protocolChip(order: Order): TextView {
+        val stage = ServiceProtocolLogic.effectiveStage(order)
+        val needsDecision =
+            ServiceProtocolLogic.clientAction(order) != ClientProtocolAction.NONE
+        val (bg, fg) = when {
+            needsDecision -> Design.GOLD_SOFT to Design.GOLD_DEEP
+            stage == ProtocolStage.CANCELLED -> Design.RED_SOFT to Design.RED
+            stage == ProtocolStage.DELIVERED || stage == ProtocolStage.COMPLETED ||
+                stage == ProtocolStage.AGREEMENT_ACTIVE ||
+                stage == ProtocolStage.TRIP_DELIVERED ->
+                Design.GREEN_SOFT to Design.GREEN
+            stage == ProtocolStage.REQUESTED ||
+                stage == ProtocolStage.AVAILABILITY_CHECK ->
+                Design.GOLD_SOFT to Design.GOLD_DEEP
+            else -> Design.SKY_SOFT to Design.SKY
         }
-        return tv(status.label, 12f, fg, bold = true).apply {
+        return tv(stage.label, 12f, fg, bold = true).apply {
             background = Design.pill(this@MainActivity, bg)
             setPadding(dp(12), dp(5), dp(12), dp(5))
             gravity = Gravity.CENTER
@@ -1245,6 +1332,7 @@ class MainActivity : Activity() {
     private companion object {
         const val LOCATION_REQUEST_CODE = 42
         const val NOTIFICATION_REQUEST_CODE = 43
+        const val PRESCRIPTION_CAMERA_REQUEST_CODE = 44
         /** نبضة الإبقاء حيًا: كتالوج وطلباتي كل 3 ثوانٍ أثناء الواجهة. */
         const val KEEP_ALIVE_REFRESH_MILLIS = 3_000L
         /** مدة بقاء بطاقة التنبيه داخل التطبيق قبل اختفائها. */
@@ -1332,21 +1420,25 @@ class MainActivity : Activity() {
 
         // الخدمات
         body.addView(sectionTitle("خدماتنا ليك"))
+        // أربعة أقسام منفصلة واضحة أولًا، لكل قسم مقدموه
+        // وطلباته ومراحله وحده، ثم الخدمات السريعة الأخرى.
         val services = listOf(
-            ServiceTile("مقاضي وبقالات", "خضار ولحوم ومواد البيت", IconType.BASKET, Design.GREEN_SOFT, Design.GREEN) {
-                go { storeListScreen(ServiceType.GROCERY) }
-            },
-            ServiceTile("طلبات مطاعم", "فول، مشويات، أسماك، عصائر", IconType.CLOCHE, Design.RED_SOFT, Design.RED) {
+            ServiceTile("مطاعم", "فول، مشويات، أسماك، عصائر", IconType.CLOCHE, Design.RED_SOFT, Design.RED) {
                 go { storeListScreen(ServiceType.RESTAURANT) }
             },
-            ServiceTile("ترحيل مدارس", "اشتراك أسبوعي أو شهري", IconType.BUS, Design.SKY_SOFT, Design.SKY) {
-                replaceRoot(Tab.SCHOOL) { schoolScreen() }
+            ServiceTile("بقالة ومقاضي", "خضار ولحوم ومواد البيت", IconType.BASKET, Design.GREEN_SOFT, Design.GREEN) {
+                go { storeListScreen(ServiceType.GROCERY) }
+            },
+            ServiceTile("صيدلية", "اكتب الدواء أو صوّر الروشتة", IconType.PHARMACY, Design.GREEN_SOFT, Design.GREEN) {
+                go { sectionScreen(ProtocolServiceType.PHARMACY) }
+            },
+            ServiceTile("ترحيل مدارس", "اتفاق يومي أو أسبوعي أو شهري", IconType.BUS, Design.SKY_SOFT, Design.SKY) {
+                replaceRoot(Tab.SCHOOL) {
+                    sectionScreen(ProtocolServiceType.SCHOOL_TRANSPORT)
+                }
             },
             ServiceTile("توصيل طرود", "من باب لباب داخل العاصمة", IconType.BOX, Design.GOLD_SOFT, Design.GOLD_DEEP) {
                 go { quickServiceScreen(ServiceType.PARCEL) }
-            },
-            ServiceTile("صيدلية", "أدوية ومستلزمات عناية", IconType.PHARMACY, Design.GREEN_SOFT, Design.GREEN) {
-                go { quickServiceScreen(ServiceType.PHARMACY) }
             },
             ServiceTile("خدمات منزلية", "سباكة، كهرباء، تنظيف", IconType.WRENCH, Design.VIOLET_SOFT, Design.VIOLET) {
                 go { homeServicesScreen() }
@@ -1406,22 +1498,48 @@ class MainActivity : Activity() {
         offersScroll.addView(offersRow)
         body.addView(offersScroll)
 
-        // مقدمو خدمة حقيقيون قريبون إن وجدوا على الخادم؛ وإلا
+        // مقدمو كل قسم تحت عنوان قسمه وحده لا مخلوطين؛ وإلا
         // البيانات التجريبية احتياطًا كما هي دون إرباك العميل.
         if (providers.isNotEmpty()) {
-            body.addView(sectionTitle("مقدمو خدمة قريبون"))
-            providers.forEach { provider ->
-                val card = providerCard(provider)
-                body.addView(card, fullWidth(card, topMarginDp = 10))
+            ServiceProtocolLogic.mainSections.forEach { section ->
+                val sectionProviders =
+                    ServiceProtocolLogic.providersInSection(providers, section)
+                if (sectionProviders.isNotEmpty()) {
+                    body.addView(sectionTitle(section.label))
+                    sectionProviders.forEach { provider ->
+                        val card = providerCard(provider)
+                        body.addView(card, fullWidth(card, topMarginDp = 10))
+                    }
+                }
+            }
+            val otherProviders = ServiceProtocolLogic.providersInSection(
+                providers, ProtocolServiceType.OTHER
+            )
+            if (otherProviders.isNotEmpty()) {
+                body.addView(sectionTitle(ProtocolServiceType.OTHER.label))
+                otherProviders.forEach { provider ->
+                    val card = providerCard(provider)
+                    body.addView(card, fullWidth(card, topMarginDp = 10))
+                }
             }
         } else {
-            body.addView(sectionTitle("قريب منك", "كل البقالات") {
+            // التجريبي احتياطًا، مجمعًا بقسميه أيضًا لا مخلوطًا.
+            body.addView(sectionTitle("مطاعم قريبة منك", "كل المطاعم") {
+                go { storeListScreen(ServiceType.RESTAURANT) }
+            })
+            Catalog.restaurants.sortedByDescending { it.rating }.take(3)
+                .forEach { store ->
+                    val card = storeCard(store)
+                    body.addView(card, fullWidth(card, topMarginDp = 10))
+                }
+            body.addView(sectionTitle("بقالة ومقاضي قريبة منك", "كل البقالات") {
                 go { storeListScreen(ServiceType.GROCERY) }
             })
-            Catalog.allStores.sortedByDescending { it.rating }.take(5).forEach { store ->
-                val card = storeCard(store)
-                body.addView(card, fullWidth(card, topMarginDp = 10))
-            }
+            Catalog.groceryStores.sortedByDescending { it.rating }.take(3)
+                .forEach { store ->
+                    val card = storeCard(store)
+                    body.addView(card, fullWidth(card, topMarginDp = 10))
+                }
         }
 
         page.addView(scrollPage(body))
@@ -1469,13 +1587,15 @@ class MainActivity : Activity() {
         if (provider.phone.isNotBlank()) {
             texts.addView(tv("الهاتف: ${provider.phone}", 12f, Design.MUTED))
         }
-        texts.addView(
-            tv(
-                "توصيل ${Pricing.formatSdg(provider.deliveryFee)} • " +
-                    "الحد الأدنى ${Pricing.formatSdg(provider.minOrder)}",
-                12f, Design.MUTED
+        if (provider.type != ProviderType.SCHOOL_TRANSPORT) {
+            texts.addView(
+                tv(
+                    "توصيل ${Pricing.formatSdg(provider.deliveryFee)} • " +
+                        "الحد الأدنى ${Pricing.formatSdg(provider.minOrder)}",
+                    12f, Design.MUTED
+                )
             )
-        )
+        }
         row.addView(
             texts,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -1497,8 +1617,17 @@ class MainActivity : Activity() {
         card.addView(row)
         if (!provider.open) card.alpha = 0.75f
         Design.pressable(card)
-        card.setOnClickListener { go { storeDetailScreen(providerStore(provider)) } }
+        card.setOnClickListener { openProvider(provider) }
         return card
+    }
+
+    /** يفتح مقدمًا في قسمه وحده: سلة للمطعم/البقالة، ونموذج للصيدلية/الترحيل. */
+    private fun openProvider(provider: Provider) {
+        when (ServiceProtocolLogic.sectionOf(provider)) {
+            ProtocolServiceType.PHARMACY -> go { pharmacyFormScreen(provider) }
+            ProtocolServiceType.SCHOOL_TRANSPORT -> go { schoolFormScreen(provider) }
+            else -> go { storeDetailScreen(providerStore(provider)) }
+        }
     }
 
     private fun storeCard(store: Store): View {
@@ -1668,8 +1797,31 @@ class MainActivity : Activity() {
                 body.addView(card, fullWidth(card, topMarginDp = 10))
             }
         }
+        // طلبات هذا القسم ومراحلها فقط تحت مقدميه.
+        val section = if (isGrocery) {
+            ProtocolServiceType.GROCERY
+        } else {
+            ProtocolServiceType.RESTAURANT
+        }
+        appendSectionOrders(body, section)
         page.addView(scrollPage(body))
         return page
+    }
+
+    /** يضيف طلبات قسم واحد بمراحلها إلى جسم شاشة قسمه. */
+    private fun appendSectionOrders(body: LinearLayout, section: ProtocolServiceType) {
+        val sectionOrders = ServiceProtocolLogic.ordersInSection(orders, section)
+        body.addView(sectionTitle("طلباتي — ${section.label}"))
+        if (sectionOrders.isEmpty()) {
+            body.addView(
+                tv("لسه ما عندك طلبات في قسم ${section.label}.", 13f, Design.MUTED)
+            )
+        } else {
+            sectionOrders.forEach { order ->
+                val card = orderCard(order)
+                body.addView(card, fullWidth(card, topMarginDp = 10))
+            }
+        }
     }
 
     private fun storeDetailScreen(inputStore: Store): View {
@@ -2181,8 +2333,21 @@ class MainActivity : Activity() {
                         providerLat = provider?.lat ?: 0.0,
                         providerLng = provider?.lng ?: 0.0,
                         itemsText = OrderLogic.itemsText(lines),
-                        updatedAt = now
+                        updatedAt = now,
+                        serviceType = (provider?.type?.serverValue
+                            ?: if (store.type == ServiceType.GROCERY) {
+                                ProtocolServiceType.GROCERY.serverValue
+                            } else {
+                                ProtocolServiceType.RESTAURANT.serverValue
+                            }),
+                        protocolStage = ProtocolStage.REQUESTED.serverValue
                     )
+                    ordersSectionFilter =
+                        if (store.type == ServiceType.GROCERY) {
+                            ProtocolServiceType.GROCERY
+                        } else {
+                            ProtocolServiceType.RESTAURANT
+                        }
                     if (manualPoint != null) {
                         profile.latitude = manualPoint.lat
                         profile.longitude = manualPoint.lng
@@ -2362,8 +2527,24 @@ class MainActivity : Activity() {
                         customerLng = customerPoint.lng,
                         providerName = title,
                         itemsText = OrderLogic.itemsText(lines),
-                        updatedAt = now
+                        updatedAt = now,
+                        serviceType = if (type == ServiceType.PHARMACY) {
+                            ProtocolServiceType.PHARMACY.serverValue
+                        } else {
+                            ProtocolServiceType.OTHER.serverValue
+                        },
+                        protocolStage = if (type == ServiceType.PHARMACY) {
+                            ProtocolStage.AVAILABILITY_CHECK.serverValue
+                        } else {
+                            ProtocolStage.REQUESTED.serverValue
+                        }
                     )
+                    ordersSectionFilter =
+                        if (type == ServiceType.PHARMACY) {
+                            ProtocolServiceType.PHARMACY
+                        } else {
+                            ProtocolServiceType.OTHER
+                        }
                     submitOrder(order)
                 }
             }
@@ -2373,88 +2554,398 @@ class MainActivity : Activity() {
         return page
     }
 
-    // ---------- ترحيل المدارس ----------
+    // ---------- قسما الصيدلية وترحيل المدارس ----------
 
-    private fun schoolScreen(): View {
-        screenKind = "school"
+    /**
+     * شاشة قسم الصيدلية أو ترحيل المدارس وحده: مقدموه فقط،
+     * وطلباتي فيه بمراحلها فقط، وزر طلب جديد بنموذج قسمه.
+     * حجوزات الترحيل القديمة (school_bookings) تبقى معروضة
+     * في قسم الترحيل حتى لا تضيع، والجديد كله طلبات orders.
+     */
+    private fun sectionScreen(section: ProtocolServiceType): View {
+        screenKind = "section"
+        loadProviders()
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
         }
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-            background = Design.headerBackground(this@MainActivity)
-            setPadding(dp(18), dp(20), dp(18), dp(22))
-        }
-        val headerRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        headerRow.addView(iconBadge(IconType.BUS, Design.GOLD, Design.GREEN_DEEP, 52, Design.GREEN_DEEP))
-        val headerTexts = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-            setPadding(dp(12), 0, 0, 0)
-        }
-        headerTexts.addView(tv("ترحيل المدارس", 24f, Color.WHITE, bold = true))
-        headerTexts.addView(tv("أولادك يصلوا بأمان، وبالك مرتاح", 13f, Design.GOLD))
-        headerRow.addView(
-            headerTexts,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        page.addView(
+            screenHeader(
+                section.label,
+                if (section == ProtocolServiceType.PHARMACY) {
+                    "اكتب الدواء أو صوّر الروشتة، والصيدلية تؤكد التوفر والسعر"
+                } else {
+                    "اتفاق يومي أو أسبوعي أو شهري، وتتبع رحلة اليوم"
+                }
+            )
         )
-        header.addView(headerRow)
-        page.addView(header)
-
         val body = pageColumn()
-        body.addView(sectionTitle("حجز اشتراك جديد"))
+        val newButton = btn(
+            if (section == ProtocolServiceType.PHARMACY) {
+                "طلب دواء جديد"
+            } else {
+                "طلب حجز ترحيل جديد"
+            },
+            Design.BtnStyle.ACCENT
+        ) {
+            if (section == ProtocolServiceType.PHARMACY) {
+                go { pharmacyFormScreen() }
+            } else {
+                go { schoolFormScreen() }
+            }
+        }
+        body.addView(newButton, fullWidth(newButton, topMarginDp = 4))
+        body.addView(sectionTitle("مقدمو ${section.label}"))
+        val sectionProviders = ServiceProtocolLogic.providersInSection(providers, section)
+        if (sectionProviders.isEmpty()) {
+            body.addView(
+                tv(
+                    "لسه ما في مقدمين مسجلين في قسم ${section.label}. " +
+                        "جرّب بعد قليل، فالقائمة تتحدث تلقائيًا.",
+                    13f, Design.MUTED
+                )
+            )
+        } else {
+            sectionProviders.forEach { provider ->
+                val card = providerCard(provider)
+                body.addView(card, fullWidth(card, topMarginDp = 10))
+            }
+        }
+        appendSectionOrders(body, section)
+        if (section == ProtocolServiceType.SCHOOL_TRANSPORT && bookings.isNotEmpty()) {
+            body.addView(sectionTitle("حجوزات سابقة", "تحديث") { refreshBookings() })
+            bookings.forEach { booking ->
+                val card = bookingCard(booking)
+                body.addView(card, fullWidth(card, topMarginDp = 10))
+            }
+        }
+        page.addView(scrollPage(body))
+        return page
+    }
+
+    /**
+     * نموذج طلب صيدلية لمقدم صيدلية مختار: كتابة الدواء أو
+     * تصوير الروشتة بالكاميرا (مضغوطة ≤300KB)، ويُنشأ الطلب
+     * في orders بمرحلة فحص التوفر حتى تؤكد الصيدلية السعر.
+     */
+    private fun pharmacyFormScreen(preselected: Provider? = null): View {
+        screenKind = "pharmacyForm"
+        loadProviders()
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        page.addView(screenHeader("طلب دواء", "الصيدلية تؤكد التوفر والسعر قبل التحضير"))
+        val body = pageColumn()
+        val pharmacies = ServiceProtocolLogic.providersInSection(
+            providers, ProtocolServiceType.PHARMACY
+        )
+        if (pharmacies.isEmpty()) {
+            // شاشة قائمة لا نموذج، فتتحدث عند وصول الكتالوج.
+            screenKind = "section"
+            body.addView(spacer(16))
+            body.addView(
+                tv(
+                    "لسه ما في صيدليات مسجلة. جرّب بعد قليل، " +
+                        "فالقائمة تتحدث تلقائيًا كل 3 ثوانٍ.",
+                    14f, Design.MUTED
+                ).apply { gravity = Gravity.CENTER }
+            )
+            page.addView(scrollPage(body))
+            return page
+        }
+        body.addView(tv("اختر الصيدلية", 13f, Design.MUTED, bold = true))
+        val providerSpinner = spinner(
+            pharmacies.map {
+                it.name + if (it.district.isNotBlank()) " — ${it.district}" else ""
+            },
+            pharmacies.indexOfFirst { it.id == preselected?.id }.coerceAtLeast(0)
+        )
+        body.addView(providerSpinner, fullWidth(providerSpinner, topMarginDp = 4))
+        val productsText = tv("", 12f, Design.MUTED)
+        fun updateProductsText() {
+            val provider = pharmacies[providerSpinner.selectedItemPosition]
+            val names = providerProducts
+                .filter { it.providerId == provider.id && it.available }
+                .take(8)
+                .joinToString("، ") { "${it.name} (${Pricing.formatSdg(it.price)})" }
+            productsText.text =
+                if (names.isBlank()) "" else "من أصنافها: $names"
+        }
+        providerSpinner.onItemSelectedListener =
+            object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: android.widget.AdapterView<*>?,
+                    view: View?,
+                    position: Int,
+                    id: Long
+                ) = updateProductsText()
+
+                override fun onNothingSelected(
+                    parent: android.widget.AdapterView<*>?
+                ) = Unit
+            }
+        body.addView(productsText, fullWidth(productsText, topMarginDp = 6))
+        updateProductsText()
+
+        body.addView(sectionTitle("الدواء أو الروشتة"))
+        val medicineInput = input(
+            "اسم الدواء والجرعة والكمية… (أو صوّر الروشتة تحت)",
+            "",
+            singleLine = false
+        )
+        body.addView(medicineInput, fullWidth(medicineInput))
+        var prescriptionPhoto = ""
+        val photoStatus = tv("ما صورت روشتة بعد.", 12f, Design.MUTED)
+        val photoPreview = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            contentDescription = "صورة الروشتة"
+            background = Design.card(this@MainActivity, 14, Design.GREEN_SOFT)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(190)
+            ).apply { topMargin = dp(8) }
+            visibility = View.GONE
+        }
+        lateinit var removePhotoButton: Button
+        removePhotoButton = btn("حذف صورة الروشتة", Design.BtnStyle.GHOST) {
+            prescriptionPhoto = ""
+            photoPreview.visibility = View.GONE
+            photoStatus.text = "ما صورت روشتة بعد."
+            removePhotoButton.visibility = View.GONE
+        }
+        removePhotoButton.visibility = View.GONE
+        val cameraButton = btn("صوّر الروشتة بالكاميرا", Design.BtnStyle.SOFT) {
+            capturePrescriptionPhoto { encoded ->
+                if (encoded.isNotBlank() &&
+                    ServiceProtocolLogic.prescriptionWithinLimit(encoded)
+                ) {
+                    prescriptionPhoto = encoded
+                    photoStatus.text = "تم تصوير الروشتة وضغطها، جاهزة للإرسال."
+                    decodeProofPhoto(encoded)?.let { bitmap ->
+                        photoPreview.setImageBitmap(bitmap)
+                        photoPreview.visibility = View.VISIBLE
+                    }
+                    removePhotoButton.visibility = View.VISIBLE
+                } else if (encoded.isNotBlank()) {
+                    toast("الصورة كبيرة، قرّب الكاميرا من الروشتة وصوّرها مرة أخرى.")
+                }
+            }
+        }
+        body.addView(cameraButton, fullWidth(cameraButton, topMarginDp = 10))
+        body.addView(photoStatus, fullWidth(photoStatus, topMarginDp = 6))
+        body.addView(photoPreview)
+        body.addView(removePhotoButton, fullWidth(removePhotoButton, topMarginDp = 8))
+
+        body.addView(sectionTitle("عنوان التوصيل"))
+        val districtInput = input("الحي", profile.area)
+        body.addView(districtInput, fullWidth(districtInput))
+        val defaultAddress = listOf(profile.area, profile.address)
+            .filter { it.isNotBlank() }.joinToString(" — ")
+        val addressInput = input("العنوان بالتفصيل", defaultAddress)
+        body.addView(addressInput, fullWidth(addressInput, topMarginDp = 10))
+        val phoneInput = input("رقم الهاتف", profile.phone, InputType.TYPE_CLASS_PHONE)
+        body.addView(phoneInput, fullWidth(phoneInput, topMarginDp = 10))
+        val notesInput = input("ملاحظات (اختياري)", "", singleLine = false)
+        body.addView(notesInput, fullWidth(notesInput, topMarginDp = 10))
+        body.addView(spacer(8))
+        body.addView(
+            tv(
+                "بعد الإرسال تتأكد الصيدلية من التوفر وتؤكد السعر أو تعرض بديلًا، " +
+                    "ولن يبدأ التحضير إلا بعد تأكيدك.",
+                12f, Design.MUTED
+            )
+        )
+
+        val confirmButton = btn("إرسال طلب الدواء", Design.BtnStyle.ACCENT) {
+            val provider = pharmacies[providerSpinner.selectedItemPosition]
+            val medicine = medicineInput.text.toString().trim()
+            val address = addressInput.text.toString().trim()
+            val phone = phoneInput.text.toString().trim()
+            when {
+                !canPlaceOrdersOrWarn() -> Unit
+                !provider.open ->
+                    toast("هذه الصيدلية مغلقة الآن، اختر صيدلية مفتوحة.")
+                !settings.isSignedIn ->
+                    toast("سجّل الدخول من حسابي أولًا حتى يصل طلبك إلى ${provider.name}.")
+                medicine.isBlank() && prescriptionPhoto.isBlank() ->
+                    toast("اكتب اسم الدواء أو صوّر الروشتة أولًا.")
+                address.isBlank() -> toast("اكتب عنوان التوصيل.")
+                phone.length < 9 -> toast("اكتب رقم هاتف صحيح.")
+                else -> {
+                    val now = System.currentTimeMillis()
+                    val customerPoint = if (profile.hasLocation) {
+                        GeoPoint(profile.latitude, profile.longitude)
+                    } else {
+                        GeoPoint.KHARTOUM
+                    }
+                    val lineName = medicine.ifBlank { "روشتة مصورة" }
+                    val lines = listOf(OrderLine(lineName, 1, 0L))
+                    val order = Order(
+                        id = newId("PHR"),
+                        type = ServiceType.PHARMACY,
+                        title = provider.name,
+                        lines = lines,
+                        subtotal = 0L,
+                        deliveryFee = provider.deliveryFee,
+                        total = provider.deliveryFee,
+                        address = address,
+                        phone = phone,
+                        notes = notesInput.text.toString().trim(),
+                        createdAt = now,
+                        status = OrderStatus.PENDING,
+                        customerName = profile.name,
+                        customerDistrict = districtInput.text.toString().trim()
+                            .ifBlank { profile.area },
+                        customerLat = customerPoint.lat,
+                        customerLng = customerPoint.lng,
+                        providerId = provider.id,
+                        providerName = provider.name,
+                        providerType = provider.type.serverValue,
+                        providerDistrict = provider.district,
+                        providerAddress = provider.address,
+                        providerPhone = provider.phone,
+                        providerLat = provider.lat,
+                        providerLng = provider.lng,
+                        itemsText = lineName,
+                        updatedAt = now,
+                        serviceType = ProtocolServiceType.PHARMACY.serverValue,
+                        protocolStage = ProtocolStage.AVAILABILITY_CHECK.serverValue,
+                        prescriptionPhoto = prescriptionPhoto
+                    )
+                    profile.address = address
+                    profile.phone = phone
+                    local.saveProfile(profile)
+                    ordersSectionFilter = ProtocolServiceType.PHARMACY
+                    submitOrder(order)
+                }
+            }
+        }
+        body.addView(confirmButton, fullWidth(confirmButton, topMarginDp = 16))
+        page.addView(scrollPage(body))
+        return page
+    }
+
+    /**
+     * نموذج طلب حجز ترحيل مدارس لمقدم ترحيل مختار من القائمة:
+     * الطالب والمدرسة والحي والعنوان ونوع الاتفاق ووقتا
+     * الذهاب والعودة. يُنشأ في orders بحالة pending ومرحلة
+     * requested حتى يعرض المقدم اتفاقه فيؤكده العميل أو يرفضه.
+     */
+    private fun schoolFormScreen(preselected: Provider? = null): View {
+        screenKind = "schoolForm"
+        loadProviders()
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        page.addView(
+            screenHeader("طلب حجز ترحيل", "المقدم يعرض اتفاقه، وأنت تؤكده أو ترفضه")
+        )
+        val body = pageColumn()
+        val transporters = ServiceProtocolLogic.providersInSection(
+            providers, ProtocolServiceType.SCHOOL_TRANSPORT
+        )
+        if (transporters.isEmpty()) {
+            screenKind = "section"
+            body.addView(spacer(16))
+            body.addView(
+                tv(
+                    "لسه ما في مقدمي ترحيل مدارس مسجلين. جرّب بعد قليل، " +
+                        "فالقائمة تتحدث تلقائيًا كل 3 ثوانٍ.",
+                    14f, Design.MUTED
+                ).apply { gravity = Gravity.CENTER }
+            )
+            page.addView(scrollPage(body))
+            return page
+        }
+        body.addView(tv("اختر مقدم الترحيل", 13f, Design.MUTED, bold = true))
+        val providerSpinner = spinner(
+            transporters.map {
+                it.name + if (it.district.isNotBlank()) " — ${it.district}" else ""
+            },
+            transporters.indexOfFirst { it.id == preselected?.id }.coerceAtLeast(0)
+        )
+        body.addView(providerSpinner, fullWidth(providerSpinner, topMarginDp = 4))
+
+        body.addView(sectionTitle("بيانات الطالب والمدرسة"))
         val studentInput = input("اسم الطالب")
         body.addView(studentInput, fullWidth(studentInput))
         body.addView(spacer(10))
         body.addView(tv("المدرسة", 13f, Design.MUTED, bold = true))
         val schoolSpinner = spinner(Catalog.schools)
         body.addView(schoolSpinner, fullWidth(schoolSpinner, topMarginDp = 4))
+        val customSchoolInput = input("أو اكتب اسم مدرسة أخرى (اختياري)")
+        body.addView(customSchoolInput, fullWidth(customSchoolInput, topMarginDp = 10))
         body.addView(spacer(10))
         body.addView(tv("الحي", 13f, Design.MUTED, bold = true))
         val areaIndex = Catalog.areas.indexOf(profile.area).coerceAtLeast(0)
         val areaSpinner = spinner(Catalog.areas, areaIndex)
         body.addView(areaSpinner, fullWidth(areaSpinner, topMarginDp = 4))
-        val pickupInput = input("نقطة الركوب (أقرب علامة للبيت)")
-        body.addView(pickupInput, fullWidth(pickupInput, topMarginDp = 10))
+        val addressInput = input(
+            "العنوان ونقطة الركوب (أقرب علامة للبيت)",
+            profile.address
+        )
+        body.addView(addressInput, fullWidth(addressInput, topMarginDp = 10))
 
-        var plan = SchoolPlan.MONTHLY
+        var agreement = AgreementType.MONTHLY
         var direction = TripDirection.BOTH
         var days = 5
         val priceText = tv("", 17f, Design.GREEN_DEEP, bold = true).apply {
             gravity = Gravity.CENTER
         }
-        fun updatePrice() {
+        fun estimate(): Long {
             val area = Catalog.areas[areaSpinner.selectedItemPosition]
-            val estimate = Pricing.schoolEstimate(
+            val plan = when (agreement) {
+                AgreementType.DAILY -> SchoolPlan.DAILY
+                AgreementType.WEEKLY -> SchoolPlan.WEEKLY
+                AgreementType.MONTHLY -> SchoolPlan.MONTHLY
+            }
+            return Pricing.schoolEstimate(
                 plan, direction, days, Catalog.distanceFactor(area)
             )
-            priceText.text = "السعر التقديري: ${Pricing.formatSdg(estimate)} / ${plan.label}"
         }
-        areaSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(
-                parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long
-            ) = updatePrice()
+        fun updatePrice() {
+            priceText.text =
+                "السعر التقديري: ${Pricing.formatSdg(estimate())} / ${agreement.label}"
+        }
+        areaSpinner.onItemSelectedListener =
+            object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: android.widget.AdapterView<*>?,
+                    view: View?,
+                    position: Int,
+                    id: Long
+                ) = updatePrice()
 
-            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
-        }
+                override fun onNothingSelected(
+                    parent: android.widget.AdapterView<*>?
+                ) = Unit
+            }
 
         body.addView(spacer(12))
-        body.addView(tv("نوع الاشتراك", 13f, Design.MUTED, bold = true))
-        val planChips = chipGroup(listOf("شهري (خصم 10%)", "أسبوعي"), 0) { index ->
-            plan = if (index == 0) SchoolPlan.MONTHLY else SchoolPlan.WEEKLY
+        body.addView(tv("نوع الاتفاق", 13f, Design.MUTED, bold = true))
+        val agreementChips = chipGroup(
+            listOf(
+                AgreementType.DAILY.label,
+                AgreementType.WEEKLY.label,
+                AgreementType.MONTHLY.label
+            ),
+            2
+        ) { index ->
+            agreement = listOf(
+                AgreementType.DAILY, AgreementType.WEEKLY, AgreementType.MONTHLY
+            )[index]
             updatePrice()
         }
-        body.addView(planChips, fullWidth(planChips, topMarginDp = 4))
+        body.addView(agreementChips, fullWidth(agreementChips, topMarginDp = 4))
         body.addView(spacer(12))
         body.addView(tv("الاتجاه", 13f, Design.MUTED, bold = true))
         val directionChips = chipGroup(
-            listOf(TripDirection.BOTH.label, TripDirection.TO_SCHOOL.label, TripDirection.FROM_SCHOOL.label),
+            listOf(
+                TripDirection.BOTH.label,
+                TripDirection.TO_SCHOOL.label,
+                TripDirection.FROM_SCHOOL.label
+            ),
             0
         ) { index ->
             direction = listOf(
@@ -2495,62 +2986,110 @@ class MainActivity : Activity() {
         daysRow.addView(daysButton("−", -1))
         body.addView(daysRow)
 
+        body.addView(sectionTitle("وقتا الذهاب والعودة"))
+        val pickupTimeInput = input("وقت الذهاب (مثال: 06:30 صباحًا)")
+        body.addView(pickupTimeInput, fullWidth(pickupTimeInput))
+        val returnTimeInput = input("وقت العودة (مثال: 02:30 ظهرًا)")
+        body.addView(returnTimeInput, fullWidth(returnTimeInput, topMarginDp = 10))
+
         val priceCard = cardBox(Design.GOLD_SOFT)
         priceCard.addView(priceText)
         priceCard.addView(
             tv(
-                "سعر تقديري حسب الحي والأيام، ويؤكده منسق الترحيل معك قبل بدء الاشتراك.",
+                "سعر تقديري حسب الحي والأيام؛ السعر النهائي والفترة والسائق " +
+                    "يصلونك في عرض اتفاق من المقدم لتأكيده أو رفضه.",
                 12f, Design.MUTED
             ).apply { gravity = Gravity.CENTER }
         )
         body.addView(priceCard, fullWidth(priceCard, topMarginDp = 14))
         updatePrice()
 
-        val phoneInput = input("رقم هاتف ولي الأمر", profile.phone, InputType.TYPE_CLASS_PHONE)
+        val phoneInput = input(
+            "رقم هاتف ولي الأمر", profile.phone, InputType.TYPE_CLASS_PHONE
+        )
         body.addView(phoneInput, fullWidth(phoneInput, topMarginDp = 12))
         val notesInput = input("ملاحظات (اختياري)", "", singleLine = false)
         body.addView(notesInput, fullWidth(notesInput, topMarginDp = 10))
 
-        val confirmButton = btn("تأكيد حجز الترحيل", Design.BtnStyle.ACCENT) {
+        val confirmButton = btn("إرسال طلب الحجز", Design.BtnStyle.ACCENT) {
+            val provider = transporters[providerSpinner.selectedItemPosition]
             val student = studentInput.text.toString().trim()
-            val pickup = pickupInput.text.toString().trim()
+            val school = customSchoolInput.text.toString().trim()
+                .ifBlank { Catalog.schools[schoolSpinner.selectedItemPosition] }
+            val address = addressInput.text.toString().trim()
+            val pickupTime = pickupTimeInput.text.toString().trim()
+            val returnTime = returnTimeInput.text.toString().trim()
             val phone = phoneInput.text.toString().trim()
             when {
+                !canPlaceOrdersOrWarn() -> Unit
+                !provider.open ->
+                    toast("مقدم الترحيل هذا مغلق الآن، اختر مقدمًا مفتوحًا.")
+                !settings.isSignedIn ->
+                    toast("سجّل الدخول من حسابي أولًا حتى يصل طلبك إلى ${provider.name}.")
                 student.isBlank() -> toast("اكتب اسم الطالب.")
-                pickup.isBlank() -> toast("اكتب نقطة الركوب.")
+                address.isBlank() -> toast("اكتب العنوان ونقطة الركوب.")
+                pickupTime.isBlank() -> toast("اكتب وقت الذهاب.")
+                returnTime.isBlank() -> toast("اكتب وقت العودة.")
                 phone.length < 9 -> toast("اكتب رقم هاتف صحيح.")
                 else -> {
                     val area = Catalog.areas[areaSpinner.selectedItemPosition]
-                    val booking = SchoolBooking(
+                    val now = System.currentTimeMillis()
+                    val customerPoint = if (profile.hasLocation) {
+                        GeoPoint(profile.latitude, profile.longitude)
+                    } else {
+                        GeoPoint.KHARTOUM
+                    }
+                    val estimate = estimate()
+                    val summary = "ترحيل $student إلى $school — " +
+                        "اتفاق ${agreement.label}، ${direction.label}، " +
+                        "$days أيام أسبوعيًا، ذهاب $pickupTime وعودة $returnTime"
+                    val lines = listOf(OrderLine(summary, 1, estimate))
+                    val userNotes = notesInput.text.toString().trim()
+                    val order = Order(
                         id = newId("BUS"),
-                        studentName = student,
-                        school = Catalog.schools[schoolSpinner.selectedItemPosition],
-                        area = area,
-                        pickupPoint = pickup,
-                        plan = plan,
-                        direction = direction,
-                        daysPerWeek = days,
-                        price = Pricing.schoolEstimate(
-                            plan, direction, days, Catalog.distanceFactor(area)
-                        ),
+                        type = ServiceType.SCHOOL_TRANSPORT,
+                        title = provider.name,
+                        lines = lines,
+                        subtotal = estimate,
+                        deliveryFee = 0L,
+                        total = estimate,
+                        address = address,
                         phone = phone,
-                        notes = notesInput.text.toString().trim(),
-                        createdAt = System.currentTimeMillis()
+                        notes = userNotes,
+                        createdAt = now,
+                        status = OrderStatus.PENDING,
+                        customerName = profile.name,
+                        customerDistrict = area,
+                        customerLat = customerPoint.lat,
+                        customerLng = customerPoint.lng,
+                        providerId = provider.id,
+                        providerName = provider.name,
+                        providerType = provider.type.serverValue,
+                        providerDistrict = provider.district,
+                        providerAddress = provider.address,
+                        providerPhone = provider.phone,
+                        providerLat = provider.lat,
+                        providerLng = provider.lng,
+                        itemsText = summary,
+                        updatedAt = now,
+                        serviceType = ProtocolServiceType.SCHOOL_TRANSPORT.serverValue,
+                        protocolStage = ProtocolStage.REQUESTED.serverValue,
+                        agreementType = agreement.serverValue,
+                        pickupTime = pickupTime,
+                        returnTime = returnTime,
+                        studentName = student,
+                        schoolName = school
                     )
-                    submitBooking(booking)
+                    profile.area = area
+                    profile.address = address
+                    profile.phone = phone
+                    local.saveProfile(profile)
+                    ordersSectionFilter = ProtocolServiceType.SCHOOL_TRANSPORT
+                    submitOrder(order)
                 }
             }
         }
         body.addView(confirmButton, fullWidth(confirmButton, topMarginDp = 16))
-
-        // حجوزاتي
-        if (bookings.isNotEmpty()) {
-            body.addView(sectionTitle("حجوزاتي", "تحديث") { refreshBookings() })
-            bookings.forEach { booking ->
-                body.addView(bookingCard(booking), fullWidth(bookingCard(booking), topMarginDp = 10))
-            }
-        }
-
         page.addView(scrollPage(body))
         return page
     }
@@ -2620,27 +3159,6 @@ class MainActivity : Activity() {
         return card
     }
 
-    private fun submitBooking(booking: SchoolBooking) {
-        if (!canPlaceOrdersOrWarn()) return
-        bookings.add(0, booking)
-        local.saveBookings(bookings)
-        if (settings.isSignedIn) {
-            toast("استلمنا حجز الترحيل، جارٍ تأكيده…")
-            runAsync({
-                booking.serverId = FirebaseClient(settings).createBooking(booking)
-                local.saveSettings(settings)
-                local.saveBookings(bookings)
-                null
-            }) { error ->
-                if (error == null) toast("تم استلام حجز الترحيل بنجاح.")
-                else toast("الحجز محفوظ على الجهاز، وسنؤكده عند عودة الاتصال.")
-            }
-        } else {
-            toast("استلمنا حجز الترحيل وحفظناه على الجهاز. سجّل الدخول من حسابي لحفظه في حسابك.")
-        }
-        refresh()
-    }
-
     private fun refreshBookings() {
         if (!settings.isSignedIn) {
             toast("سجّل الدخول من حسابي أولًا.")
@@ -2700,6 +3218,9 @@ class MainActivity : Activity() {
             }
             body.addView(refreshButton, fullWidth(refreshButton, topMarginDp = 4))
         }
+        // مصفاة بنفس أقسام الخدمات: الكل مجمعة، أو قسم وحده.
+        body.addView(sectionFilterChips())
+        val filter = ordersSectionFilter
         if (orders.isEmpty()) {
             body.addView(spacer(28))
             body.addView(iconBadge(IconType.RECEIPT, Design.SAND, Design.GOLD_DEEP, 84).apply {
@@ -2715,13 +3236,85 @@ class MainActivity : Activity() {
                 go { storeListScreen(ServiceType.GROCERY) }
             }
             body.addView(startButton, fullWidth(startButton, topMarginDp = 16))
+        } else if (filter != null) {
+            val sectionOrders = ServiceProtocolLogic.ordersInSection(orders, filter)
+            body.addView(sectionTitle("طلباتي — ${filter.label}"))
+            if (sectionOrders.isEmpty()) {
+                body.addView(
+                    tv(
+                        "لسه ما عندك طلبات في قسم ${filter.label}.",
+                        14f, Design.MUTED
+                    ).apply { gravity = Gravity.CENTER }
+                )
+            } else {
+                sectionOrders.forEach { order ->
+                    val card = orderCard(order)
+                    body.addView(card, fullWidth(card, topMarginDp = 10))
+                }
+            }
         } else {
-            orders.forEach { order ->
-                body.addView(orderCard(order), fullWidth(orderCard(order), topMarginDp = 10))
+            // الكل: مجمعة تحت عناوين أقسامها، كل قسم بطلباته فقط.
+            val sections = ServiceProtocolLogic.mainSections +
+                ProtocolServiceType.OTHER
+            sections.forEach { section ->
+                val sectionOrders =
+                    ServiceProtocolLogic.ordersInSection(orders, section)
+                if (sectionOrders.isNotEmpty()) {
+                    body.addView(sectionTitle(section.label))
+                    sectionOrders.forEach { order ->
+                        val card = orderCard(order)
+                        body.addView(card, fullWidth(card, topMarginDp = 10))
+                    }
+                }
             }
         }
         page.addView(scrollPage(body))
         return page
+    }
+
+    /** شرائح مصفاة «طلباتي» بنفس الأقسام، قابلة للتمرير أفقيًا. */
+    private fun sectionFilterChips(): View {
+        val options: List<Pair<String, ProtocolServiceType?>> =
+            listOf("الكل" to null) +
+                ServiceProtocolLogic.mainSections.map { it.label to it } +
+                listOf(ProtocolServiceType.OTHER.label to ProtocolServiceType.OTHER)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(0, dp(10), 0, dp(2))
+        }
+        options.forEachIndexed { index, (label, section) ->
+            val selected = ordersSectionFilter == section
+            val chip = tv(
+                label, 13f,
+                if (selected) Color.WHITE else Design.INK,
+                bold = true
+            ).apply {
+                gravity = Gravity.CENTER
+                background = Design.pill(
+                    this@MainActivity,
+                    if (selected) Design.GREEN else Design.CARD,
+                    if (selected) Design.GOLD else Design.LINE
+                )
+                setPadding(dp(14), dp(9), dp(14), dp(9))
+                Design.pressable(this)
+                setOnClickListener {
+                    ordersSectionFilter = section
+                    refresh()
+                }
+            }
+            val params = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            if (index > 0) params.marginStart = dp(8)
+            row.addView(chip, params)
+        }
+        return HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            addView(row)
+        }
     }
 
     private fun orderIcon(type: ServiceType): Pair<IconType, Pair<Int, Int>> = when (type) {
@@ -2729,6 +3322,7 @@ class MainActivity : Activity() {
         ServiceType.RESTAURANT -> IconType.CLOCHE to (Design.RED_SOFT to Design.RED)
         ServiceType.PARCEL -> IconType.BOX to (Design.GOLD_SOFT to Design.GOLD_DEEP)
         ServiceType.PHARMACY -> IconType.PHARMACY to (Design.GREEN_SOFT to Design.GREEN)
+        ServiceType.SCHOOL_TRANSPORT -> IconType.BUS to (Design.SKY_SOFT to Design.SKY)
         ServiceType.HOME_SERVICE -> IconType.WRENCH to (Design.VIOLET_SOFT to Design.VIOLET)
         ServiceType.CLEANING -> IconType.LEAF to (Design.SKY_SOFT to Design.SKY)
         ServiceType.OTHER -> IconType.BOX to (Design.SAND to Design.GOLD_DEEP)
@@ -2741,28 +3335,68 @@ class MainActivity : Activity() {
             layoutDirection = View.LAYOUT_DIRECTION_RTL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val (icon, colors) = orderIcon(order.type)
+        val (icon, colors) = orderIcon(
+            when (ServiceProtocolLogic.sectionOf(order)) {
+                ProtocolServiceType.RESTAURANT -> ServiceType.RESTAURANT
+                ProtocolServiceType.GROCERY -> ServiceType.GROCERY
+                ProtocolServiceType.PHARMACY -> ServiceType.PHARMACY
+                ProtocolServiceType.SCHOOL_TRANSPORT -> ServiceType.SCHOOL_TRANSPORT
+                ProtocolServiceType.OTHER -> order.type
+            }
+        )
         row.addView(iconBadge(icon, colors.first, colors.second, 52))
         val texts = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
             setPadding(dp(12), 0, 0, 0)
         }
+        val section = ServiceProtocolLogic.sectionOf(order)
         texts.addView(tv(order.title, 16f, Design.INK, bold = true))
-        texts.addView(tv("${order.type.label} • ${formatDate(order.createdAt)}", 12f, Design.MUTED))
-        if (order.hasCourier) {
+        texts.addView(
+            tv("${section.label} • ${formatDate(order.createdAt)}", 12f, Design.MUTED)
+        )
+        if (section == ProtocolServiceType.SCHOOL_TRANSPORT &&
+            order.studentName.isNotBlank()
+        ) {
+            texts.addView(
+                tv(
+                    "الطالب: ${order.studentName}" +
+                        if (order.schoolName.isNotBlank()) {
+                            " — ${order.schoolName}"
+                        } else {
+                            ""
+                        },
+                    12f, Design.MUTED
+                )
+            )
+        }
+        if (order.driverName.isNotBlank()) {
+            texts.addView(
+                tv("السائق: ${order.driverName}", 12f, Design.GOLD_DEEP, bold = true)
+            )
+        } else if (order.hasCourier) {
             texts.addView(
                 tv("المندوب: ${order.courierName}", 12f, Design.GOLD_DEEP, bold = true)
             )
         }
+        if (ServiceProtocolLogic.clientAction(order) != ClientProtocolAction.NONE) {
+            texts.addView(
+                tv("يحتاج تأكيدك — افتح الطلب", 12f, Design.RED, bold = true)
+            )
+        }
+        val displayPrice = when {
+            order.agreementPrice > 0L -> order.agreementPrice
+            order.confirmedPrice > 0L -> order.confirmedPrice + order.deliveryFee
+            else -> order.total
+        }
         texts.addView(
-            tv(Pricing.formatSdg(order.total), 14f, Design.GREEN, bold = true)
+            tv(Pricing.formatSdg(displayPrice), 14f, Design.GREEN, bold = true)
         )
         row.addView(
             texts,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
-        row.addView(statusChip(order.effectiveStatus()))
+        row.addView(protocolChip(order))
         card.addView(row)
         Design.pressable(card)
         val orderId = order.id
@@ -2802,7 +3436,7 @@ class MainActivity : Activity() {
         page.addView(
             screenHeader(
                 order.title.ifBlank { "طلبك" },
-                "${order.type.label} • ${formatDate(order.createdAt)}"
+                "${ServiceProtocolLogic.sectionOf(order).label} • ${formatDate(order.createdAt)}"
             )
         )
         val body = pageColumn()
@@ -2816,9 +3450,12 @@ class MainActivity : Activity() {
             body.addView(refreshButton, fullWidth(refreshButton, topMarginDp = 4))
         }
 
-        // خط مراحل التتبع
+        // خط مراحل بروتوكول قسم هذا الطلب وحده
+        val section = ServiceProtocolLogic.sectionOf(order)
         val timelineCard = cardBox()
-        timelineCard.addView(tv("تتبع الطلب", 16f, Design.GREEN_DEEP, bold = true))
+        timelineCard.addView(
+            tv("تتبع الطلب — ${section.label}", 16f, Design.GREEN_DEEP, bold = true)
+        )
         if (status == OrderStatus.CANCELLED) {
             timelineCard.addView(tv("هذا الطلب ملغي.", 14f, Design.RED, bold = true))
             if (order.cancelReason.isNotBlank()) {
@@ -2832,7 +3469,7 @@ class MainActivity : Activity() {
                 )
             }
         } else {
-            val stages = OrderLogic.trackingStages(order)
+            val stages = ServiceProtocolLogic.stagesFor(order)
             stages.forEachIndexed { index, stage ->
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -2862,10 +3499,23 @@ class MainActivity : Activity() {
                         bold = stage.current
                     )
                 )
-                if (stage.atMillis > 0L) {
-                    stageTexts.addView(
-                        tv(formatDate(stage.atMillis), 12f, Design.MUTED)
-                    )
+                val stageAt = when (stage.stage) {
+                    ProtocolStage.REQUESTED,
+                    ProtocolStage.AVAILABILITY_CHECK -> order.createdAt
+                    ProtocolStage.AGREEMENT_ACTIVE,
+                    ProtocolStage.PRICE_CONFIRMED -> order.acceptedAt
+                    ProtocolStage.PREPARING -> order.preparingAt
+                    ProtocolStage.READY, ProtocolStage.TRIP_READY -> order.readyAt
+                    ProtocolStage.PICKED_UP,
+                    ProtocolStage.TRIP_PICKED_UP -> order.pickedUpAt
+                    ProtocolStage.ON_THE_WAY,
+                    ProtocolStage.RETURNING -> order.onTheWayAt
+                    ProtocolStage.DELIVERED, ProtocolStage.TRIP_DELIVERED,
+                    ProtocolStage.COMPLETED -> order.deliveredAt
+                    else -> 0L
+                }
+                if (stageAt > 0L && stage.reached) {
+                    stageTexts.addView(tv(formatDate(stageAt), 12f, Design.MUTED))
                 }
                 row.addView(
                     stageTexts,
@@ -2899,6 +3549,14 @@ class MainActivity : Activity() {
             }
         }
         body.addView(timelineCard, fullWidth(timelineCard, topMarginDp = 12))
+
+        // تفاصيل بروتوكول القسم وقرار العميل المنتظر إن وجد
+        protocolDetailsCard(order)?.let { card ->
+            body.addView(card, fullWidth(card, topMarginDp = 12))
+        }
+        protocolActionCard(order)?.let { card ->
+            body.addView(card, fullWidth(card, topMarginDp = 12))
+        }
 
         // خريطة التتبع: المقدم والعميل والمندوب الحي وخط المسار
         val markers = mutableListOf<MapMarker>()
@@ -2945,12 +3603,18 @@ class MainActivity : Activity() {
             }
         }
 
-        // بيانات المندوب عند إسناده
-        if (order.hasCourier) {
+        // بيانات السائق/المندوب عند إسناده
+        if (order.hasCourier || order.driverName.isNotBlank()) {
             val courierCard = cardBox(Design.GOLD_SOFT)
-            courierCard.addView(tv("المندوب", 16f, Design.GREEN_DEEP, bold = true))
-            if (order.courierName.isNotBlank()) {
-                courierCard.addView(tv(order.courierName, 15f, Design.INK, bold = true))
+            courierCard.addView(
+                tv(
+                    if (isSchool) "السائق" else "المندوب",
+                    16f, Design.GREEN_DEEP, bold = true
+                )
+            )
+            val driverOrCourier = order.driverName.ifBlank { order.courierName }
+            if (driverOrCourier.isNotBlank()) {
+                courierCard.addView(tv(driverOrCourier, 15f, Design.INK, bold = true))
             }
             if (order.courierPhone.isNotBlank()) {
                 courierCard.addView(tv("الهاتف: ${order.courierPhone}", 13f, Design.MUTED))
@@ -2965,11 +3629,14 @@ class MainActivity : Activity() {
 
         // صورتا إثبات الاستلام والتسليم كما كتبهما المندوب في الطلب،
         // مع وقت كل صورة ولمس للتكبير؛ تظهر كل واحدة عند وجودها فقط
+        val isSchool = section == ProtocolServiceType.SCHOOL_TRANSPORT
         val pickupProof = proofPhotoBlock(
-            "صورة إثبات الاستلام", order.pickupPhoto, order.pickupPhotoAt
+            if (isSchool) "صورة ركوب الطالب" else "صورة إثبات الاستلام",
+            order.pickupPhoto, order.pickupPhotoAt
         )
         val deliveryProof = proofPhotoBlock(
-            "صورة إثبات التسليم", order.deliveryPhoto, order.deliveryPhotoAt
+            if (isSchool) "صورة وصول الطالب" else "صورة إثبات التسليم",
+            order.deliveryPhoto, order.deliveryPhotoAt
         )
         if (pickupProof != null || deliveryProof != null) {
             val proofCard = cardBox()
@@ -3060,7 +3727,14 @@ class MainActivity : Activity() {
             tv("الإجمالي", 15f, Design.GREEN_DEEP, bold = true),
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
-        totalRow.addView(tv(Pricing.formatSdg(order.total), 15f, Design.GREEN_DEEP, bold = true))
+        val displayTotal = when {
+            order.agreementPrice > 0L -> order.agreementPrice
+            order.confirmedPrice > 0L -> order.confirmedPrice + order.deliveryFee
+            else -> order.total
+        }
+        totalRow.addView(
+            tv(Pricing.formatSdg(displayTotal), 15f, Design.GREEN_DEEP, bold = true)
+        )
         linesCard.addView(totalRow)
         linesCard.addView(spacer(8))
         val customerPlace = listOf(order.customerDistrict, order.address)
@@ -3088,6 +3762,7 @@ class MainActivity : Activity() {
                 confirm("إلغاء الطلب", "متأكد من إلغاء طلبك من ${order.title}؟") {
                     val now = System.currentTimeMillis()
                     order.status = OrderStatus.CANCELLED
+                    order.protocolStage = ProtocolStage.CANCELLED.serverValue
                     order.cancelledAt = now
                     order.cancelReason = "ألغاه العميل من التطبيق"
                     order.updatedAt = now
@@ -3112,7 +3787,11 @@ class MainActivity : Activity() {
                 }
             }
             body.addView(cancelButton, fullWidth(cancelButton, topMarginDp = 16))
-        } else if (status != OrderStatus.CANCELLED && status != OrderStatus.DELIVERED) {
+        } else if (status != OrderStatus.CANCELLED &&
+            status != OrderStatus.DELIVERED &&
+            ServiceProtocolLogic.clientAction(order) == ClientProtocolAction.NONE &&
+            ServiceProtocolLogic.effectiveStage(order) != ProtocolStage.COMPLETED
+        ) {
             body.addView(spacer(10))
             body.addView(
                 tv(
@@ -3124,6 +3803,247 @@ class MainActivity : Activity() {
 
         page.addView(scrollPage(body))
         return page
+    }
+
+    /**
+     * بطاقة تفاصيل بروتوكول قسم الطلب: اتفاق الترحيل وفترته
+     * وسائقه ورحلة اليوم، أو توفر الصيدلية وسعرها المؤكد
+     * وبديلها وروشتتها، أو بديل البقالة. null إن لا تفاصيل.
+     */
+    private fun protocolDetailsCard(order: Order): View? {
+        val section = ServiceProtocolLogic.sectionOf(order)
+        val card = cardBox()
+        var hasContent = false
+        fun line(text: String, bold: Boolean = false, color: Int = Design.INK) {
+            card.addView(tv(text, 14f, color, bold))
+            hasContent = true
+        }
+        when (section) {
+            ProtocolServiceType.SCHOOL_TRANSPORT -> {
+                card.addView(
+                    tv("اتفاق ترحيل المدارس", 16f, Design.GREEN_DEEP, bold = true)
+                )
+                if (order.studentName.isNotBlank()) line("الطالب: ${order.studentName}", true)
+                if (order.schoolName.isNotBlank()) line("المدرسة: ${order.schoolName}")
+                val place = listOf(order.customerDistrict, order.address)
+                    .filter { it.isNotBlank() }.distinct().joinToString(" — ")
+                if (place.isNotBlank()) line("الحي والعنوان: $place", color = Design.MUTED)
+                AgreementType.fromServer(order.agreementType)?.let {
+                    line("نوع الاتفاق: ${it.label}")
+                }
+                if (order.agreementPrice > 0L) {
+                    line(
+                        "سعر الاتفاق: ${Pricing.formatSdg(order.agreementPrice)}",
+                        true, Design.GREEN_DEEP
+                    )
+                } else if (order.total > 0L) {
+                    line(
+                        "السعر التقديري: ${Pricing.formatSdg(order.total)}",
+                        color = Design.MUTED
+                    )
+                }
+                if (order.agreementStart > 0L || order.agreementEnd > 0L) {
+                    val start = if (order.agreementStart > 0L) {
+                        formatDate(order.agreementStart)
+                    } else {
+                        "—"
+                    }
+                    val end = if (order.agreementEnd > 0L) {
+                        formatDate(order.agreementEnd)
+                    } else {
+                        "—"
+                    }
+                    line("فترة الاتفاق: من $start إلى $end")
+                }
+                if (order.pickupTime.isNotBlank()) {
+                    line("وقت الاستلام/الذهاب: ${order.pickupTime}")
+                }
+                if (order.returnTime.isNotBlank()) {
+                    line("وقت العودة: ${order.returnTime}")
+                }
+                if (order.driverName.isNotBlank()) {
+                    line("السائق: ${order.driverName}", true, Design.GOLD_DEEP)
+                }
+                line(
+                    "رحلة اليوم: ${ServiceProtocolLogic.effectiveStage(order).label}",
+                    true, Design.GREEN_DEEP
+                )
+            }
+            ProtocolServiceType.PHARMACY -> {
+                card.addView(tv("طلب الصيدلية", 16f, Design.GREEN_DEEP, bold = true))
+                if (order.itemsText.isNotBlank()) line("الدواء: ${order.itemsText}", true)
+                if (order.availabilityNote.isNotBlank()) {
+                    line("التوفر: ${order.availabilityNote}")
+                }
+                if (order.confirmedPrice > 0L) {
+                    line(
+                        "السعر المؤكد: ${Pricing.formatSdg(order.confirmedPrice)}" +
+                            if (order.deliveryFee > 0L) {
+                                " + توصيل ${Pricing.formatSdg(order.deliveryFee)}"
+                            } else {
+                                ""
+                            },
+                        true, Design.GREEN_DEEP
+                    )
+                }
+                if (order.substituteNote.isNotBlank()) {
+                    line("البديل المقترح: ${order.substituteNote}", true, Design.GOLD_DEEP)
+                }
+                proofPhotoBlock("صورة الروشتة", order.prescriptionPhoto, 0L)?.let {
+                    card.addView(it)
+                    hasContent = true
+                }
+            }
+            ProtocolServiceType.GROCERY -> {
+                if (order.substituteNote.isNotBlank() || order.confirmedPrice > 0L) {
+                    card.addView(
+                        tv("استبدال الأصناف", 16f, Design.GREEN_DEEP, bold = true)
+                    )
+                    if (order.substituteNote.isNotBlank()) {
+                        line("البديل المقترح: ${order.substituteNote}", true, Design.GOLD_DEEP)
+                    }
+                    if (order.confirmedPrice > 0L) {
+                        line(
+                            "السعر المؤكد: ${Pricing.formatSdg(order.confirmedPrice)}",
+                            true, Design.GREEN_DEEP
+                        )
+                    }
+                    if (order.availabilityNote.isNotBlank()) {
+                        line("ملاحظة التوفر: ${order.availabilityNote}", color = Design.MUTED)
+                    }
+                }
+            }
+            else -> Unit
+        }
+        return if (hasContent) card else null
+    }
+
+    /**
+     * بطاقة قرار العميل المنتظر في بروتوكول قسمه: تأكيد اتفاق
+     * الترحيل أو سعر الصيدلية أو بديل البقالة، أو رفضه بسبب
+     * مكتوب فيُلغى الطلب. null إن لا قرار منتظرًا.
+     */
+    private fun protocolActionCard(order: Order): View? {
+        val action = ServiceProtocolLogic.clientAction(order)
+        if (action == ClientProtocolAction.NONE) return null
+        val card = cardBox(Design.GOLD_SOFT)
+        val (title, bodyText, confirmLabel) = when (action) {
+            ClientProtocolAction.CONFIRM_AGREEMENT -> Triple(
+                "عرض اتفاق بانتظار تأكيدك",
+                "راجع سعر الاتفاق وفترته ووقت الاستلام والسائق فوق، " +
+                    "ثم أكّد الاتفاق أو ارفضه بسبب.",
+                "تأكيد الاتفاق"
+            )
+            ClientProtocolAction.CONFIRM_PRICE -> Triple(
+                "السعر بانتظار تأكيدك",
+                "الصيدلية أكدت التوفر والسعر" +
+                    (if (order.substituteNote.isNotBlank()) " والبديل" else "") +
+                    " فوق. لن يبدأ التحضير إلا بعد تأكيدك.",
+                "تأكيد السعر والبدء بالتحضير"
+            )
+            ClientProtocolAction.APPROVE_SUBSTITUTION -> Triple(
+                "بديل صنف بانتظار موافقتك",
+                "البقالة عرضت بديلًا لصنف في طلبك كما هو مكتوب فوق. " +
+                    "وافق عليه أو ارفضه بسبب.",
+                "الموافقة على البديل"
+            )
+            ClientProtocolAction.NONE -> return null
+        }
+        card.addView(tv(title, 16f, Design.GREEN_DEEP, bold = true))
+        card.addView(tv(bodyText, 13f, Design.INK))
+        val confirmButton = btn(confirmLabel, Design.BtnStyle.ACCENT) {
+            applyProtocolDecision(order, action, rejectReason = null)
+        }
+        card.addView(confirmButton, fullWidth(confirmButton, topMarginDp = 12))
+        val rejectButton = btn("رفض بسبب", Design.BtnStyle.DANGER) {
+            val reasonInput = input("سبب الرفض", "", singleLine = false)
+            val container = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
+                setPadding(dp(18), dp(8), dp(18), 0)
+                addView(reasonInput)
+            }
+            AlertDialog.Builder(this)
+                .setTitle("رفض العرض")
+                .setMessage("اكتب سبب الرفض، وسيُلغى الطلب ويصل السبب إلى المقدم.")
+                .setView(container)
+                .setPositiveButton("رفض وإلغاء الطلب") { _, _ ->
+                    val reason = reasonInput.text.toString().trim()
+                    if (reason.isBlank()) {
+                        toast("اكتب سبب الرفض أولًا.")
+                    } else {
+                        applyProtocolDecision(order, action, rejectReason = reason)
+                    }
+                }
+                .setNegativeButton("تراجع", null)
+                .show()
+        }
+        card.addView(rejectButton, fullWidth(rejectButton, topMarginDp = 10))
+        return card
+    }
+
+    /**
+     * يطبّق قرار العميل محليًا فورًا ويرسله برقعة حقوله فقط
+     * إن كان الطلب على الخادم؛ عند التعذر يزامن الحقيقة منه.
+     */
+    private fun applyProtocolDecision(
+        order: Order,
+        action: ClientProtocolAction,
+        rejectReason: String?
+    ) {
+        val now = System.currentTimeMillis()
+        if (rejectReason != null) {
+            order.status = OrderStatus.CANCELLED
+            order.protocolStage = ProtocolStage.CANCELLED.serverValue
+            order.cancelledAt = now
+            order.cancelReason = rejectReason
+        } else {
+            when (action) {
+                ClientProtocolAction.CONFIRM_AGREEMENT -> {
+                    order.protocolStage = ProtocolStage.AGREEMENT_ACTIVE.serverValue
+                    order.status = OrderStatus.ACCEPTED
+                    order.acceptedAt = now
+                }
+                ClientProtocolAction.CONFIRM_PRICE -> {
+                    order.protocolStage = ProtocolStage.PRICE_CONFIRMED.serverValue
+                    order.status = OrderStatus.ACCEPTED
+                    order.acceptedAt = now
+                }
+                ClientProtocolAction.APPROVE_SUBSTITUTION -> {
+                    order.protocolStage =
+                        ProtocolStage.SUBSTITUTION_APPROVED.serverValue
+                }
+                ClientProtocolAction.NONE -> return
+            }
+        }
+        order.updatedAt = now
+        local.saveOrders(orders)
+        if (settings.isSignedIn && order.serverId.isNotBlank()) {
+            val serverId = order.serverId
+            runAsync({
+                val client = FirebaseClient(settings)
+                if (rejectReason != null) {
+                    client.rejectProtocol(serverId, rejectReason)
+                } else {
+                    client.confirmProtocol(serverId, action)
+                }
+                local.saveSettings(settings)
+                null
+            }) { error ->
+                if (error != null) {
+                    toast("تعذر إرسال قرارك الآن، جارٍ تحديث حالة طلبك…")
+                    refreshSingleOrder(serverId, showResult = false)
+                }
+            }
+        }
+        toast(
+            if (rejectReason != null) {
+                "تم رفض العرض وإلغاء الطلب."
+            } else {
+                "تم تأكيد قرارك."
+            }
+        )
+        refresh()
     }
 
     /**

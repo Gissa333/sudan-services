@@ -109,6 +109,8 @@ object Pricing {
         val weeklyTrips = days * tripsPerDay
         val weekly = BASE_TRIP_FARE * weeklyTrips * distanceFactor
         val raw = when (plan) {
+            // اليومي: مشاوير يوم واحد باتجاهه المختار.
+            SchoolPlan.DAILY -> BASE_TRIP_FARE * tripsPerDay * distanceFactor
             SchoolPlan.WEEKLY -> weekly
             // الشهري: أربعة أسابيع وثلث تقريبًا مع خصم اشتراك 10%.
             SchoolPlan.MONTHLY -> weekly * 4.33 * 0.90

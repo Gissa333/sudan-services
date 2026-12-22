@@ -14,7 +14,7 @@ enum class ProviderType(
     RESTAURANT("restaurant", "مطعم", ServiceType.RESTAURANT),
     GROCERY("grocery", "بقالة وسوبرماركت", ServiceType.GROCERY),
     PHARMACY("pharmacy", "صيدلية", ServiceType.PHARMACY),
-    SCHOOL_TRANSPORT("school_transport", "ترحيل مدارس", ServiceType.OTHER),
+    SCHOOL_TRANSPORT("school_transport", "ترحيل مدارس", ServiceType.SCHOOL_TRANSPORT),
     OTHER("other", "خدمة أخرى", ServiceType.OTHER);
 
     companion object {

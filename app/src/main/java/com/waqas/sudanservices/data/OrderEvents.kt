@@ -11,7 +11,10 @@ enum class OrderEventKind {
     COURIER_ASSIGNED,
 
     /** سُلّم الطلب؛ حدث واحد بدل حدثي حالة وتسليم معًا. */
-    DELIVERED
+    DELIVERED,
+
+    /** انتقل بروتوكول القسم: عرض اتفاق/سعر/بديل، رحلة اليوم… */
+    PROTOCOL_CHANGED
 }
 
 /**
@@ -25,7 +28,13 @@ data class OrderEvent(
     val courierId: String,
     val courierName: String,
     val orderTitle: String,
-    val fingerprint: String
+    val fingerprint: String,
+    /** مرحلة البروتوكول وقت الحدث، فارغة في الطلبات القديمة. */
+    val protocolStage: String = "",
+    val serviceType: String = "",
+    val confirmedPrice: Long = 0L,
+    val agreementPrice: Long = 0L,
+    val driverName: String = ""
 )
 
 /** نتيجة كشف واحد: الأحداث الجديدة وبصمات المعروف بعدها. */
@@ -52,9 +61,26 @@ object OrderEventLogic {
     fun fingerprint(orderId: String, status: OrderStatus, courierId: String): String =
         "$orderId|${status.serverValue}|$courierId"
 
-    /** بصمة حالة طلب كما هي الآن. */
-    fun fingerprint(order: Order): String =
-        fingerprint(orderKey(order), order.effectiveStatus(), order.courierId)
+    /**
+     * بصمة حالة طلب كما هي الآن. بيانات البروتوكول (المرحلة
+     * والسعر المؤكد وسعر الاتفاق والسائق) تدخل البصمة عند
+     * وجودها فقط، فبصمة الطلب القديم تبقى كما كانت حرفيًا.
+     */
+    fun fingerprint(order: Order): String {
+        val base = fingerprint(orderKey(order), order.effectiveStatus(), order.courierId)
+        val hasProtocol = order.protocolStage.isNotBlank() ||
+            order.confirmedPrice > 0L || order.agreementPrice > 0L ||
+            order.driverName.isNotBlank() ||
+            order.substituteNote.isNotBlank() ||
+            order.availabilityNote.isNotBlank()
+        if (!hasProtocol) return base
+        return base + "|${order.protocolStage}|${order.confirmedPrice}" +
+            "|${order.agreementPrice}|${order.driverName}" +
+            "|${order.substituteNote.hashCode()}" +
+            "|${order.availabilityNote.hashCode()}" +
+            "|${order.agreementStart}|${order.agreementEnd}" +
+            "|${order.pickupTime}"
+    }
 
     /**
      * بصمات الحالات الحالية كلها، لبذر «المعروف» دون أحداث.
@@ -91,12 +117,34 @@ object OrderEventLogic {
             val statusChanged = statusNow != statusBefore
             val courierAssigned = order.courierId.isNotBlank() &&
                 order.courierId != before.courierId
-            if (!statusChanged && !courierAssigned) continue
+            // انتقال بروتوكول القسم، أو عرض سعر صيدلية دون تغير
+            // المرحلة (availability_check مع confirmedPrice جديد)،
+            // أو بديل جديد، أو تعيين سائق ترحيل.
+            val protocolChanged =
+                order.protocolStage != before.protocolStage ||
+                    order.confirmedPrice != before.confirmedPrice ||
+                    order.agreementPrice != before.agreementPrice ||
+                    (order.substituteNote.isNotBlank() &&
+                        order.substituteNote != before.substituteNote) ||
+                    (order.availabilityNote.isNotBlank() &&
+                        order.availabilityNote != before.availabilityNote) ||
+                    order.agreementStart != before.agreementStart ||
+                    order.agreementEnd != before.agreementEnd ||
+                    (order.pickupTime.isNotBlank() &&
+                        order.pickupTime != before.pickupTime &&
+                        before.protocolStage == "agreement_offered") ||
+                    (order.driverName.isNotBlank() &&
+                        order.driverName != before.driverName)
+            if (!statusChanged && !courierAssigned && !protocolChanged) continue
             val fingerprint = fingerprint(order)
             if (fingerprint in knownFingerprints) continue
+            val stageNow = ServiceProtocolLogic.effectiveStage(order)
             val kind = when {
-                statusNow == OrderStatus.DELIVERED -> OrderEventKind.DELIVERED
+                statusNow == OrderStatus.DELIVERED ||
+                    stageNow == ProtocolStage.DELIVERED ||
+                    stageNow == ProtocolStage.COMPLETED -> OrderEventKind.DELIVERED
                 courierAssigned -> OrderEventKind.COURIER_ASSIGNED
+                protocolChanged -> OrderEventKind.PROTOCOL_CHANGED
                 else -> OrderEventKind.STATUS_CHANGED
             }
             events.add(
@@ -107,7 +155,12 @@ object OrderEventLogic {
                     courierId = order.courierId,
                     courierName = order.courierName,
                     orderTitle = order.title,
-                    fingerprint = fingerprint
+                    fingerprint = fingerprint,
+                    protocolStage = order.protocolStage,
+                    serviceType = ServiceProtocolLogic.sectionOf(order).serverValue,
+                    confirmedPrice = order.confirmedPrice,
+                    agreementPrice = order.agreementPrice,
+                    driverName = order.driverName
                 )
             )
         }
@@ -131,6 +184,54 @@ object OrderEventLogic {
                 } else {
                     "تحديث على طلبك" to "طلبك من $title: ${event.status.label}."
                 }
+            OrderEventKind.PROTOCOL_CHANGED -> protocolMessage(event, title)
+        }
+    }
+
+    /** عنوان ونص حدث بروتوكول بحسب مرحلته، بالعربية الواضحة. */
+    private fun protocolMessage(event: OrderEvent, title: String): Pair<String, String> {
+        val stage = ProtocolStage.fromServer(event.protocolStage)
+        return when (stage) {
+            ProtocolStage.AGREEMENT_OFFERED ->
+                "وصلك عرض اتفاق ترحيل" to
+                    "مقدم الترحيل $title عرض اتفاقًا" +
+                    (if (event.agreementPrice > 0L) {
+                        " بسعر ${Pricing.formatSdg(event.agreementPrice)}"
+                    } else {
+                        ""
+                    }) + ". افتح الطلب لتأكيده أو رفضه."
+            ProtocolStage.AGREEMENT_ACTIVE ->
+                "اتفاق الترحيل سارٍ" to "اتفاقك مع $title مؤكد وساري."
+            ProtocolStage.TRIP_READY ->
+                "رحلة اليوم جاهزة" to "ترحيل $title جاهز لرحلة اليوم."
+            ProtocolStage.TRIP_PICKED_UP ->
+                "ركب الطالب" to "الطالب ركب ترحيل $title في طريقه إلى المدرسة."
+            ProtocolStage.TRIP_DELIVERED ->
+                "وصل الطالب إلى المدرسة" to "ترحيل $title أوصل الطالب إلى المدرسة."
+            ProtocolStage.RETURNING ->
+                "الترحيل في طريق العودة" to "ترحيل $title بدأ رحلة العودة."
+            ProtocolStage.AVAILABILITY_CHECK ->
+                if (event.confirmedPrice > 0L) {
+                    "الصيدلية أكدت السعر" to
+                        "صيدلية $title أكدت التوفر بسعر " +
+                        "${Pricing.formatSdg(event.confirmedPrice)}. " +
+                        "افتح الطلب لتأكيده قبل التحضير."
+                } else {
+                    "جارٍ التأكد من الدواء" to
+                        "صيدلية $title تتأكد من توفر دوائك."
+                }
+            ProtocolStage.PRICE_CONFIRMED ->
+                "تأكد سعر الدواء" to "طلبك من $title بانتظار التحضير."
+            ProtocolStage.SUBSTITUTION_OFFERED ->
+                "عرض بديل بانتظار موافقتك" to
+                    "$title عرض بديلًا لصنف في طلبك. افتح الطلب للموافقة أو الرفض."
+            ProtocolStage.SUBSTITUTION_APPROVED ->
+                "وافقت على البديل" to "طلبك من $title يكمل بالبديل المتفق عليه."
+            ProtocolStage.CANCELLED ->
+                "أُلغي طلبك" to "طلبك من $title أُلغي. افتح التطبيق للتفاصيل."
+            else ->
+                "تحديث على طلبك" to
+                    "طلبك من $title: ${stage?.label ?: event.status.label}."
         }
     }
 

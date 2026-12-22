@@ -8,6 +8,7 @@ enum class ServiceType(val label: String) {
     RESTAURANT("طلب مطعم"),
     PARCEL("توصيل طرد"),
     PHARMACY("صيدلية"),
+    SCHOOL_TRANSPORT("ترحيل مدارس"),
     HOME_SERVICE("صيانة منزلية"),
     CLEANING("تنظيف"),
     OTHER("خدمة أخرى")
@@ -147,7 +148,26 @@ data class Order(
     var pickupPhoto: String = "",
     var pickupPhotoAt: Long = 0L,
     var deliveryPhoto: String = "",
-    var deliveryPhotoAt: Long = 0L
+    var deliveryPhotoAt: Long = 0L,
+    // بروتوكول كل خدمة داخل الطلب الموحد نفسه (حقول اختيارية؛
+    // الطلب القديم يقرأها فارغة/صفرًا): القسم والمرحلة، واتفاق
+    // ترحيل المدارس، وروشتة الصيدلية وسعرها المؤكد، وبديل
+    // البقالة/الصيدلية، واسم سائق الترحيل.
+    var serviceType: String = "",
+    var protocolStage: String = "",
+    var agreementType: String = "",
+    var agreementPrice: Long = 0L,
+    var agreementStart: Long = 0L,
+    var agreementEnd: Long = 0L,
+    var pickupTime: String = "",
+    var returnTime: String = "",
+    var studentName: String = "",
+    var schoolName: String = "",
+    var prescriptionPhoto: String = "",
+    var confirmedPrice: Long = 0L,
+    var substituteNote: String = "",
+    var availabilityNote: String = "",
+    var driverName: String = ""
 ) {
     /** طلب من مقدم خدمة حقيقي على الخادم، لا من البيانات التجريبية. */
     val isRealProviderOrder: Boolean get() = providerId.isNotBlank()
@@ -170,6 +190,12 @@ data class Order(
     fun effectiveStatus(now: Long = System.currentTimeMillis()): OrderStatus {
         if (status == OrderStatus.CANCELLED || status == OrderStatus.DELIVERED) return status
         if (isRealProviderOrder || serverId.isNotBlank()) return status
+        // طلبات الترحيل والصيدلية لا تتقدم مع الوقت وحده؛ مراحلها
+        // بروتوكول بين العميل والمقدم لا دورة تجريبية.
+        val section = ServiceProtocolLogic.sectionOf(this)
+        if (section == ProtocolServiceType.SCHOOL_TRANSPORT ||
+            section == ProtocolServiceType.PHARMACY
+        ) return status
         val elapsedMinutes = (now - createdAt) / 60_000L
         val byTime = when {
             elapsedMinutes < 2 -> OrderStatus.PENDING
@@ -180,9 +206,18 @@ data class Order(
         return if (byTime.stageIndex > status.stageIndex) byTime else status
     }
 
-    /** الإلغاء من العميل مسموح في مرحلة الانتظار (pending) فقط. */
+    /**
+     * الإلغاء العام من العميل في مرحلة الانتظار فقط وقبل أي
+     * عرض ينتظر قراره؛ رفض الاتفاق/السعر/البديل له مساره
+     * الخاص بسبب، وبعد تفعيل الاتفاق لا إلغاء من التطبيق.
+     */
     fun canCancel(now: Long = System.currentTimeMillis()): Boolean =
-        effectiveStatus(now) == OrderStatus.PENDING
+        effectiveStatus(now) == OrderStatus.PENDING &&
+            ServiceProtocolLogic.clientAction(this) == ClientProtocolAction.NONE &&
+            ServiceProtocolLogic.effectiveStage(this) in listOf(
+                ProtocolStage.REQUESTED,
+                ProtocolStage.AVAILABILITY_CHECK
+            )
 }
 
 /** مرحلة واحدة في خط تتبع الطلب كما تُعرض للعميل. */
@@ -287,6 +322,12 @@ object OrderLogic {
             hash = 31 * hash + order.total.hashCode()
             hash = 31 * hash + order.effectiveStatus().hashCode()
             hash = 31 * hash + order.courierName.hashCode()
+            hash = 31 * hash + ServiceProtocolLogic.sectionOf(order).hashCode()
+            hash = 31 * hash + ServiceProtocolLogic.effectiveStage(order).hashCode()
+            hash = 31 * hash + order.agreementPrice.hashCode()
+            hash = 31 * hash + order.confirmedPrice.hashCode()
+            hash = 31 * hash + order.driverName.hashCode()
+            hash = 31 * hash + order.studentName.hashCode()
         }
         return hash
     }
@@ -321,11 +362,27 @@ object OrderLogic {
         hash = 31 * hash + order.pickupPhotoAt.hashCode()
         hash = 31 * hash + order.deliveryPhoto.length
         hash = 31 * hash + order.deliveryPhotoAt.hashCode()
+        hash = 31 * hash + order.serviceType.hashCode()
+        hash = 31 * hash + order.protocolStage.hashCode()
+        hash = 31 * hash + order.agreementType.hashCode()
+        hash = 31 * hash + order.agreementPrice.hashCode()
+        hash = 31 * hash + order.agreementStart.hashCode()
+        hash = 31 * hash + order.agreementEnd.hashCode()
+        hash = 31 * hash + order.pickupTime.hashCode()
+        hash = 31 * hash + order.returnTime.hashCode()
+        hash = 31 * hash + order.studentName.hashCode()
+        hash = 31 * hash + order.schoolName.hashCode()
+        hash = 31 * hash + order.prescriptionPhoto.length
+        hash = 31 * hash + order.confirmedPrice.hashCode()
+        hash = 31 * hash + order.substituteNote.hashCode()
+        hash = 31 * hash + order.availabilityNote.hashCode()
+        hash = 31 * hash + order.driverName.hashCode()
         return hash
     }
 }
 
 enum class SchoolPlan(val label: String) {
+    DAILY("يومي"),
     WEEKLY("أسبوعي"),
     MONTHLY("شهري")
 }

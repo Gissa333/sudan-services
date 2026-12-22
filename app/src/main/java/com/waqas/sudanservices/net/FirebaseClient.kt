@@ -1,5 +1,6 @@
 package com.waqas.sudanservices.net
 
+import com.waqas.sudanservices.data.ClientProtocolAction
 import com.waqas.sudanservices.data.Member
 import com.waqas.sudanservices.data.MemberLogic
 import com.waqas.sudanservices.data.MemberStatus
@@ -117,6 +118,27 @@ class FirebaseClient(private val settings: ServerSettings) {
         patchDocument(
             "orders", serverId,
             FirestoreJson.orderCancelPatch(System.currentTimeMillis(), reason)
+        )
+    }
+
+    /**
+     * يؤكد العميل قرار البروتوكول المنتظر منه وحده (اتفاق
+     * ترحيل، سعر صيدلية، بديل بقالة) برقعة حقوله فقط.
+     */
+    fun confirmProtocol(serverId: String, action: ClientProtocolAction) {
+        ensureFreshToken()
+        patchDocument(
+            "orders", serverId,
+            FirestoreJson.protocolConfirmPatch(action, System.currentTimeMillis())
+        )
+    }
+
+    /** يرفض العميل عرضًا منتظرًا قراره فيُلغى الطلب بسببه. */
+    fun rejectProtocol(serverId: String, reason: String) {
+        ensureFreshToken()
+        patchDocument(
+            "orders", serverId,
+            FirestoreJson.protocolRejectPatch(System.currentTimeMillis(), reason)
         )
     }
 

@@ -1,5 +1,6 @@
 package com.waqas.sudanservices.net
 
+import com.waqas.sudanservices.data.ClientProtocolAction
 import com.waqas.sudanservices.data.Member
 import com.waqas.sudanservices.data.MemberStatus
 import com.waqas.sudanservices.data.Order
@@ -8,7 +9,9 @@ import com.waqas.sudanservices.data.OrderLogic
 import com.waqas.sudanservices.data.OrderStatus
 import com.waqas.sudanservices.data.Provider
 import com.waqas.sudanservices.data.ProviderProduct
+import com.waqas.sudanservices.data.ProtocolStage
 import com.waqas.sudanservices.data.ProviderType
+import com.waqas.sudanservices.data.ServiceProtocolLogic
 import com.waqas.sudanservices.data.SchoolBooking
 import com.waqas.sudanservices.data.SchoolPlan
 import com.waqas.sudanservices.data.ServiceType
@@ -115,7 +118,16 @@ object FirestoreJson {
      * الطلبات مقروءة في النسخ الأقدم. الحالة تُكتب بقيمتها
      * الموحدة مثل "pending" لا باسمها القديم.
      */
-    fun orderToFields(order: Order, ownerId: String): Map<String, Any?> = linkedMapOf(
+    fun orderToFields(order: Order, ownerId: String): Map<String, Any?> {
+        // القسم والمرحلة يُكتبان دائمًا بقيمتيهما الحرفيتين،
+        // ويُستنتجان عند فراغهما حتى لا يخرج طلب بلا قسم.
+        val section = ServiceProtocolLogic.sectionOf(order)
+        val stage = if (order.protocolStage.isNotBlank()) {
+            order.protocolStage
+        } else {
+            ServiceProtocolLogic.effectiveStage(order).serverValue
+        }
+        return linkedMapOf(
         "ownerId" to ownerId,
         "customerName" to order.customerName,
         "customerPhone" to order.phone,
@@ -157,6 +169,22 @@ object FirestoreJson {
         "pickupPhotoAt" to order.pickupPhotoAt,
         "deliveryPhoto" to order.deliveryPhoto,
         "deliveryPhotoAt" to order.deliveryPhotoAt,
+        // بروتوكول كل خدمة داخل الطلب نفسه (اختياري؛ القديم فارغ)
+        "serviceType" to section.serverValue,
+        "protocolStage" to stage,
+        "agreementType" to order.agreementType,
+        "agreementPrice" to order.agreementPrice,
+        "agreementStart" to order.agreementStart,
+        "agreementEnd" to order.agreementEnd,
+        "pickupTime" to order.pickupTime,
+        "returnTime" to order.returnTime,
+        "studentName" to order.studentName,
+        "schoolName" to order.schoolName,
+        "prescriptionPhoto" to order.prescriptionPhoto,
+        "confirmedPrice" to order.confirmedPrice,
+        "substituteNote" to order.substituteNote,
+        "availabilityNote" to order.availabilityNote,
+        "driverName" to order.driverName,
         // توافق مع طلبات v1.1.0 والتجريبية
         "localId" to order.id,
         "type" to order.type.name,
@@ -167,7 +195,8 @@ object FirestoreJson {
         "address" to order.address,
         "phone" to order.phone,
         "notes" to order.notes
-    )
+        )
+    }
 
     /**
      * يفك طلبًا من الخادم بكل حقوله الجديدة، ويحوّل الحالات
@@ -193,6 +222,8 @@ object FirestoreJson {
         val type = ServiceType.values().firstOrNull { it.name == fields.str("type") }
             ?: if (providerType.isNotBlank()) {
                 ProviderType.fromServer(providerType).serviceType
+            } else if (fields.str("serviceType").isNotBlank()) {
+                ProviderType.fromServer(fields.str("serviceType")).serviceType
             } else {
                 ServiceType.GROCERY
             }
@@ -242,7 +273,23 @@ object FirestoreJson {
             pickupPhoto = fields.str("pickupPhoto"),
             pickupPhotoAt = fields.long("pickupPhotoAt"),
             deliveryPhoto = fields.str("deliveryPhoto"),
-            deliveryPhotoAt = fields.long("deliveryPhotoAt")
+            deliveryPhotoAt = fields.long("deliveryPhotoAt"),
+            // حقول البروتوكول اختيارية: غيابها في القديم فارغ/صفر
+            serviceType = fields.str("serviceType"),
+            protocolStage = fields.str("protocolStage"),
+            agreementType = fields.str("agreementType"),
+            agreementPrice = fields.long("agreementPrice"),
+            agreementStart = fields.long("agreementStart"),
+            agreementEnd = fields.long("agreementEnd"),
+            pickupTime = fields.str("pickupTime"),
+            returnTime = fields.str("returnTime"),
+            studentName = fields.str("studentName"),
+            schoolName = fields.str("schoolName"),
+            prescriptionPhoto = fields.str("prescriptionPhoto"),
+            confirmedPrice = fields.long("confirmedPrice"),
+            substituteNote = fields.str("substituteNote"),
+            availabilityNote = fields.str("availabilityNote"),
+            driverName = fields.str("driverName")
         )
     }
 
@@ -252,10 +299,50 @@ object FirestoreJson {
      */
     fun orderCancelPatch(now: Long, reason: String): Map<String, Any?> = linkedMapOf(
         "status" to OrderStatus.CANCELLED.serverValue,
+        "protocolStage" to ProtocolStage.CANCELLED.serverValue,
         "cancelledAt" to now,
         "cancelReason" to reason,
         "updatedAt" to now
     )
+
+    /**
+     * رقعة تأكيد العميل وحده بحسب قرار البروتوكول المنتظر، كما
+     * تسمح قواعد الأمان حرفيًا: تأكيد اتفاق الترحيل أو سعر
+     * الصيدلية يفعّل الطلب (accepted)، والموافقة على بديل
+     * البقالة تغيّر المرحلة فقط دون مساس بالحالة أو الأسعار.
+     */
+    fun protocolConfirmPatch(
+        action: ClientProtocolAction,
+        now: Long
+    ): Map<String, Any?> = when (action) {
+        ClientProtocolAction.CONFIRM_AGREEMENT -> linkedMapOf(
+            "status" to OrderStatus.ACCEPTED.serverValue,
+            "protocolStage" to ProtocolStage.AGREEMENT_ACTIVE.serverValue,
+            "acceptedAt" to now,
+            "updatedAt" to now
+        )
+        ClientProtocolAction.CONFIRM_PRICE -> linkedMapOf(
+            "status" to OrderStatus.ACCEPTED.serverValue,
+            "protocolStage" to ProtocolStage.PRICE_CONFIRMED.serverValue,
+            "acceptedAt" to now,
+            "updatedAt" to now
+        )
+        ClientProtocolAction.APPROVE_SUBSTITUTION -> linkedMapOf(
+            "protocolStage" to ProtocolStage.SUBSTITUTION_APPROVED.serverValue,
+            "updatedAt" to now
+        )
+        ClientProtocolAction.NONE -> emptyMap()
+    }
+
+    /** رقعة رفض العميل لعرض منتظر قراره: إلغاء بسبب مكتوب. */
+    fun protocolRejectPatch(now: Long, reason: String): Map<String, Any?> =
+        linkedMapOf(
+            "status" to OrderStatus.CANCELLED.serverValue,
+            "protocolStage" to ProtocolStage.CANCELLED.serverValue,
+            "cancelledAt" to now,
+            "cancelReason" to reason,
+            "updatedAt" to now
+        )
 
     // ---------- مقدمو الخدمة وأصنافهم ----------
 
