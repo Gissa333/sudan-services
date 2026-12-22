@@ -7,9 +7,9 @@ import org.json.JSONObject
 // © 2026 وقاص عباس جاويش التوم — جميع الحقوق محفوظة.
 
 /**
- * الحفظ المحلي على الجهاز: الملف الشخصي، إعدادات الخادم، الطلبات
- * وحجوزات الترحيل. هذا ما يجعل الوضع التجريبي يعمل كاملًا دون خادم،
- * ويعمل أيضًا كذاكرة مؤقتة لطلبات الخادم.
+ * الحفظ المحلي على الجهاز: الملف الشخصي، جلسة الحساب، الطلبات
+ * وحجوزات الترحيل كذاكرة مؤقتة. إعدادات الخادم لا تُحفظ هنا
+ * إطلاقًا؛ هي خاصة ومدمجة داخليًا في التطبيق.
  */
 class LocalStore(context: Context) {
 
@@ -33,32 +33,42 @@ class LocalStore(context: Context) {
             .apply()
     }
 
-    // ---------- إعدادات الخادم ----------
+    // ---------- جلسة الحساب ----------
 
     fun loadSettings(): ServerSettings = ServerSettings(
-        // الثوابت المدمجة في FirebaseConfig هي الافتراضي حتى يعمل
-        // التطبيق جاهزًا؛ التجاوز اليدوي من الإعدادات المتقدمة يسبقها.
-        projectId = (prefs.getString("fb_project", "") ?: "")
-            .ifBlank { com.waqas.sudanservices.net.FirebaseConfig.PROJECT_ID },
-        apiKey = (prefs.getString("fb_api_key", "") ?: "")
-            .ifBlank { com.waqas.sudanservices.net.FirebaseConfig.WEB_API_KEY },
         email = prefs.getString("fb_email", "") ?: "",
         uid = prefs.getString("fb_uid", "") ?: "",
         idToken = prefs.getString("fb_id_token", "") ?: "",
         refreshToken = prefs.getString("fb_refresh_token", "") ?: "",
-        tokenExpiresAt = prefs.getLong("fb_token_expires", 0L)
+        tokenExpiresAt = prefs.getLong("fb_token_expires", 0L),
+        memberStatus = MemberStatus.fromServer(prefs.getString("member_status", null))
     )
 
     fun saveSettings(settings: ServerSettings) {
         prefs.edit()
-            .putString("fb_project", settings.projectId)
-            .putString("fb_api_key", settings.apiKey)
+            // إزالة أي تجاوز قديم لإعدادات الخادم من نسخ سابقة نهائيًا.
+            .remove("fb_project")
+            .remove("fb_api_key")
             .putString("fb_email", settings.email)
             .putString("fb_uid", settings.uid)
             .putString("fb_id_token", settings.idToken)
             .putString("fb_refresh_token", settings.refreshToken)
             .putLong("fb_token_expires", settings.tokenExpiresAt)
+            .putString("member_status", settings.memberStatus.serverValue)
             .apply()
+    }
+
+    /**
+     * هل سبق تسجيل مستند هذا العضو؟ يميّز أول دخول (يُنشأ المستند)
+     * عن حذف الأدمن للمستند (لا يُعاد إنشاؤه من تطبيق العميل).
+     */
+    fun wasMemberRegistered(uid: String): Boolean =
+        uid.isNotBlank() && prefs.getString("member_registered_uid", "") == uid
+
+    fun markMemberRegistered(uid: String) {
+        if (uid.isNotBlank()) {
+            prefs.edit().putString("member_registered_uid", uid).apply()
+        }
     }
 
     // ---------- الطلبات ----------

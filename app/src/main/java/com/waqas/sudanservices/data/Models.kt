@@ -134,16 +134,18 @@ data class Profile(
     var address: String = ""
 )
 
-/** إعدادات خادم Firebase (خدمة قوقل) التي يدخلها صاحب التطبيق. */
+/**
+ * جلسة حساب العميل فقط. إعدادات الخادم خاصة ومدمجة داخليًا في
+ * التطبيق (FirebaseConfig) ولا تُحفظ هنا ولا تُعدَّل من الواجهة.
+ */
 data class ServerSettings(
-    var projectId: String = "",
-    var apiKey: String = "",
     var email: String = "",
     var uid: String = "",
     var idToken: String = "",
     var refreshToken: String = "",
-    var tokenExpiresAt: Long = 0L
+    var tokenExpiresAt: Long = 0L,
+    /** آخر حالة عضو معروفة، لتطبيق التجميد فور فتح التطبيق. */
+    var memberStatus: MemberStatus = MemberStatus.UNKNOWN
 ) {
-    val isConfigured: Boolean get() = projectId.isNotBlank() && apiKey.isNotBlank()
-    val isSignedIn: Boolean get() = isConfigured && uid.isNotBlank() && idToken.isNotBlank()
+    val isSignedIn: Boolean get() = uid.isNotBlank() && idToken.isNotBlank()
 }

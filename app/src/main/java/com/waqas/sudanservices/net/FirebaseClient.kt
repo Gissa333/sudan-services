@@ -1,6 +1,10 @@
 package com.waqas.sudanservices.net
 
+import com.waqas.sudanservices.data.Member
+import com.waqas.sudanservices.data.MemberLogic
+import com.waqas.sudanservices.data.MemberStatus
 import com.waqas.sudanservices.data.Order
+import com.waqas.sudanservices.data.Profile
 import com.waqas.sudanservices.data.SchoolBooking
 import com.waqas.sudanservices.data.ServerSettings
 import org.json.JSONArray
@@ -15,17 +19,15 @@ import java.nio.charset.StandardCharsets
 
 // © 2026 وقاص عباس جاويش التوم — جميع الحقوق محفوظة.
 
-/** خطأ خادم/شبكة برسالة عربية جاهزة للعرض على العميل. */
+/** خطأ اتصال برسالة عربية بسيطة جاهزة للعرض على العميل. */
 class FirebaseException(message: String) : Exception(message)
 
 /**
- * عميل Firebase (خدمة قوقل) عبر واجهات REST الرسمية فقط، دون أي SDK خارجي:
- * - Firebase Auth: تسجيل وإنشاء حساب بالبريد وكلمة المرور (identitytoolkit).
- * - Cloud Firestore: إنشاء وقراءة وتحديث طلبات المستخدم وحجوزاته.
+ * عميل الخادم الخاص المدمج داخليًا في التطبيق، عبر واجهات REST
+ * الرسمية فقط ودون أي SDK خارجي. إعدادات الخادم ثوابت داخلية
+ * (FirebaseConfig) لا تظهر للعميل ولا تُعدَّل من الواجهة.
  *
  * كل الدوال حاجبة (blocking) ويجب استدعاؤها من خيط خلفي.
- * لا يوجد أي مفتاح حقيقي في الكود: Project ID وWeb API Key يدخلهما
- * صاحب التطبيق من شاشة إعدادات الخادم ويُحفظان على الجهاز فقط.
  */
 class FirebaseClient(private val settings: ServerSettings) {
 
@@ -46,12 +48,13 @@ class FirebaseClient(private val settings: ServerSettings) {
         settings.idToken = ""
         settings.refreshToken = ""
         settings.tokenExpiresAt = 0L
+        settings.memberStatus = MemberStatus.UNKNOWN
     }
 
     private fun authRequest(action: String, email: String, password: String) {
         requireConfigured()
         val url = "https://identitytoolkit.googleapis.com/v1/accounts:$action" +
-            "?key=${enc(settings.apiKey)}"
+            "?key=${enc(FirebaseConfig.WEB_API_KEY)}"
         val body = JSONObject()
             .put("email", email.trim())
             .put("password", password)
@@ -64,7 +67,7 @@ class FirebaseClient(private val settings: ServerSettings) {
         val expiresIn = response.optString("expiresIn").toLongOrNull() ?: 3600L
         settings.tokenExpiresAt = System.currentTimeMillis() + expiresIn * 1000L
         if (settings.uid.isBlank() || settings.idToken.isBlank()) {
-            throw FirebaseException("رد الخادم غير مكتمل، حاول مرة أخرى.")
+            throw FirebaseException("تعذر إتمام تسجيل الدخول، حاول مرة أخرى.")
         }
     }
 
@@ -72,10 +75,10 @@ class FirebaseClient(private val settings: ServerSettings) {
     private fun ensureFreshToken() {
         requireConfigured()
         if (settings.uid.isBlank() || settings.refreshToken.isBlank()) {
-            throw FirebaseException("سجّل الدخول أولًا من شاشة حسابي لربط الطلبات بالخادم.")
+            throw FirebaseException("سجّل الدخول أولًا من شاشة حسابي.")
         }
         if (System.currentTimeMillis() < settings.tokenExpiresAt - 60_000L) return
-        val url = "https://securetoken.googleapis.com/v1/token?key=${enc(settings.apiKey)}"
+        val url = "https://securetoken.googleapis.com/v1/token?key=${enc(FirebaseConfig.WEB_API_KEY)}"
         val body = JSONObject()
             .put("grant_type", "refresh_token")
             .put("refresh_token", settings.refreshToken)
@@ -91,14 +94,14 @@ class FirebaseClient(private val settings: ServerSettings) {
 
     // ---------- الطلبات ----------
 
-    /** ينشئ طلبًا في مجموعة orders ويعيد معرّف المستند على الخادم. */
+    /** ينشئ طلبًا في مجموعة orders ويعيد معرّف مستنده. */
     fun createOrder(order: Order): String {
         ensureFreshToken()
         val fields = FirestoreJson.orderToFields(order, settings.uid)
         return createDocument("orders", fields)
     }
 
-    /** يجلب طلبات المستخدم وحده من الخادم، الأحدث أولًا. */
+    /** يجلب طلبات المستخدم وحده، الأحدث أولًا. */
     fun fetchOrders(): List<Order> {
         ensureFreshToken()
         return queryOwnDocuments("orders").map { (id, fields) ->
@@ -106,7 +109,7 @@ class FirebaseClient(private val settings: ServerSettings) {
         }.sortedByDescending { it.createdAt }
     }
 
-    /** يحدّث حالة طلب على الخادم (إلغاء مثلًا). */
+    /** يحدّث حالة طلب (إلغاء مثلًا). */
     fun updateOrderStatus(serverId: String, status: String) {
         ensureFreshToken()
         patchDocument("orders", serverId, mapOf("status" to status))
@@ -132,10 +135,95 @@ class FirebaseClient(private val settings: ServerSettings) {
         patchDocument("school_bookings", serverId, mapOf("cancelled" to true))
     }
 
+
+    // ---------- مستند العضو ----------
+
+    /**
+     * يزامن مستند العضو users/{uid} عند إنشاء الحساب وأول دخول
+     * وكل دخول وبدء التطبيق:
+     * - إن وُجد المستند: يحدّث بيانات العميل وlastLoginAt فقط،
+     *   ويعيد العضو بحالته كما حددتها الإدارة (active/frozen).
+     * - إن غاب ولم يكن مسجلًا من قبل: ينشئه active/member.
+     * - إن غاب وكان مسجلًا من قبل: حذفه الأدمن؛ يعيد null
+     *   ولا يعيد إنشاءه.
+     */
+    fun syncMember(profile: Profile, wasRegisteredBefore: Boolean): Member? {
+        ensureFreshToken()
+        val now = System.currentTimeMillis()
+        val existing = fetchMember()
+        if (existing != null) {
+            patchDocument(
+                "users", settings.uid,
+                FirestoreJson.memberProfilePatch(
+                    profile.name, profile.phone, profile.area, now
+                )
+            )
+            settings.memberStatus = existing.status
+            return existing.copy(
+                name = profile.name.ifBlank { existing.name },
+                phone = profile.phone.ifBlank { existing.phone },
+                district = profile.area.ifBlank { existing.district },
+                lastLoginAt = now
+            )
+        }
+        if (!MemberLogic.shouldCreateMemberDoc(
+                docExists = false, wasRegisteredBefore = wasRegisteredBefore
+            )
+        ) {
+            return null
+        }
+        val member = Member(
+            uid = settings.uid,
+            email = settings.email,
+            name = profile.name,
+            phone = profile.phone,
+            district = profile.area,
+            status = MemberStatus.ACTIVE,
+            role = Member.ROLE_MEMBER,
+            createdAt = now,
+            lastLoginAt = now
+        )
+        createDocumentWithId("users", settings.uid, FirestoreJson.memberToFields(member))
+        settings.memberStatus = MemberStatus.ACTIVE
+        return member
+    }
+
+    /** يقرأ مستند العضو؛ null إن لم يوجد (لم يُنشأ أو حذفه الأدمن). */
+    fun fetchMember(): Member? {
+        ensureFreshToken()
+        val url = "${documentsBase()}/users/${enc(settings.uid)}"
+        val (code, text) = requestRawWithStatus("GET", url, null, settings.idToken)
+        if (code == 404) return null
+        if (code !in 200..299) throw FirebaseException(arabicError(code, text))
+        val document = try {
+            JSONObject(text)
+        } catch (e: Exception) {
+            throw FirebaseException("تعذر إتمام العملية، حاول لاحقًا.")
+        }
+        val fields = FirestoreJson.decodeFields(
+            document.optJSONObject("fields") ?: JSONObject()
+        )
+        val member = FirestoreJson.memberFromFields(fields, settings.uid)
+        settings.memberStatus = member.status
+        return member
+    }
+
+    /** يحدّث بيانات العضو الشخصية فقط، دون مساس بالحالة أو الدور. */
+    fun updateMemberProfile(profile: Profile) {
+        ensureFreshToken()
+        patchDocument(
+            "users", settings.uid,
+            FirestoreJson.memberProfilePatch(
+                profile.name, profile.phone, profile.area,
+                System.currentTimeMillis()
+            )
+        )
+    }
+
     // ---------- Firestore REST ----------
 
     private fun documentsBase(): String =
-        "https://firestore.googleapis.com/v1/projects/${enc(settings.projectId)}" +
+        "https://firestore.googleapis.com/v1/projects/${enc(FirebaseConfig.PROJECT_ID)}" +
             "/databases/(default)/documents"
 
     private fun createDocument(collection: String, fields: Map<String, Any?>): String {
@@ -143,6 +231,15 @@ class FirebaseClient(private val settings: ServerSettings) {
         val response = postJson(url, FirestoreJson.documentBody(fields), settings.idToken)
         val name = response.optString("name")
         return name.substringAfterLast('/', name)
+    }
+
+    private fun createDocumentWithId(
+        collection: String,
+        documentId: String,
+        fields: Map<String, Any?>
+    ) {
+        val url = "${documentsBase()}/$collection?documentId=${enc(documentId)}"
+        postJson(url, FirestoreJson.documentBody(fields), settings.idToken)
     }
 
     private fun patchDocument(collection: String, documentId: String, fields: Map<String, Any?>) {
@@ -169,7 +266,7 @@ class FirebaseClient(private val settings: ServerSettings) {
             }
         } catch (e: Exception) {
             if (e is FirebaseException) throw e
-            throw FirebaseException("تعذر قراءة رد الخادم، حاول لاحقًا.")
+            throw FirebaseException("تعذر إتمام العملية، حاول لاحقًا.")
         }
         return result
     }
@@ -177,10 +274,9 @@ class FirebaseClient(private val settings: ServerSettings) {
     // ---------- HTTP ----------
 
     private fun requireConfigured() {
-        if (!settings.isConfigured) {
-            throw FirebaseException(
-                "الخادم غير مضبوط بعد. أدخل Project ID وWeb API Key من شاشة حسابي."
-            )
+        // الثوابت مدمجة فعليًا؛ غيابها داخليًا يعني العمل محليًا بصمت.
+        if (!FirebaseConfig.isEmbedded) {
+            throw FirebaseException("تعذر إتمام العملية الآن، حاول بعد قليل.")
         }
     }
 
@@ -192,7 +288,7 @@ class FirebaseClient(private val settings: ServerSettings) {
         return try {
             JSONObject(raw)
         } catch (e: Exception) {
-            throw FirebaseException("رد غير متوقع من الخادم، حاول لاحقًا.")
+            throw FirebaseException("تعذر إتمام العملية، حاول لاحقًا.")
         }
     }
 
@@ -207,45 +303,57 @@ class FirebaseClient(private val settings: ServerSettings) {
     }
 
     private fun requestRaw(method: String, url: String, body: String, bearer: String?): String {
+        val (code, text) = requestRawWithStatus(method, url, body, bearer)
+        if (code !in 200..299) {
+            throw FirebaseException(arabicError(code, text))
+        }
+        return text
+    }
+
+    private fun requestRawWithStatus(
+        method: String,
+        url: String,
+        body: String?,
+        bearer: String?
+    ): Pair<Int, String> {
         var connection: HttpURLConnection? = null
         try {
             connection = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = method
                 connectTimeout = 15_000
                 readTimeout = 20_000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setRequestProperty("Accept", "application/json")
                 if (!bearer.isNullOrBlank()) {
                     setRequestProperty("Authorization", "Bearer $bearer")
                 }
+                if (body != null) {
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                }
             }
-            OutputStreamWriter(connection.outputStream, StandardCharsets.UTF_8).use { writer ->
-                writer.write(body)
+            if (body != null) {
+                OutputStreamWriter(connection.outputStream, StandardCharsets.UTF_8).use { writer ->
+                    writer.write(body)
+                }
             }
             val code = connection.responseCode
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
             val text = if (stream == null) "" else BufferedReader(
                 InputStreamReader(stream, StandardCharsets.UTF_8)
             ).use { it.readText() }
-            if (code !in 200..299) {
-                throw FirebaseException(arabicError(code, text))
-            }
-            return text
-        } catch (e: FirebaseException) {
-            throw e
+            return code to text
         } catch (e: java.net.UnknownHostException) {
             throw FirebaseException("لا يوجد اتصال بالإنترنت، تحقق من الشبكة وحاول مجددًا.")
         } catch (e: java.net.SocketTimeoutException) {
-            throw FirebaseException("الشبكة بطيئة وانتهت مهلة الاتصال بالخادم، حاول مجددًا.")
+            throw FirebaseException("الشبكة بطيئة وانتهت مهلة الاتصال، حاول مجددًا.")
         } catch (e: Exception) {
-            throw FirebaseException("تعذر الاتصال بخادم قوقل الآن، حاول بعد قليل.")
+            throw FirebaseException("تعذر الاتصال الآن، حاول بعد قليل.")
         } finally {
             connection?.disconnect()
         }
     }
 
-    /** يحوّل أخطاء Firebase إلى عبارات عربية واضحة للعميل. */
+    /** يحوّل الأخطاء إلى عبارات عربية بسيطة للعميل. */
     private fun arabicError(code: Int, body: String): String {
         val serverMessage = try {
             val json = JSONObject(body)
@@ -266,18 +374,18 @@ class FirebaseClient(private val settings: ServerSettings) {
             serverMessage.contains("INVALID_EMAIL") ->
                 "صيغة البريد الإلكتروني غير صحيحة."
             serverMessage.contains("USER_DISABLED") ->
-                "هذا الحساب موقوف، راجع إدارة التطبيق."
+                MemberLogic.FROZEN_MESSAGE
             serverMessage.contains("TOO_MANY_ATTEMPTS") ->
                 "محاولات كثيرة متتالية، انتظر قليلًا ثم حاول."
             serverMessage.contains("API key not valid") || serverMessage.contains("API_KEY_INVALID") ->
-                "Web API Key غير صحيح، راجعه في إعدادات الخادم."
+                "تعذر إتمام العملية الآن، حاول بعد قليل."
             code == 401 || code == 403 ->
-                "رفض الخادم الطلب: تأكد من تسجيل الدخول ومن قواعد أمان Firestore."
+                "تعذر إتمام الطلب، تأكد من تسجيل الدخول وحاول مجددًا."
             code == 404 ->
-                "لم يُعثر على المشروع أو قاعدة البيانات، راجع Project ID وإنشاء Firestore."
+                "تعذر إتمام العملية الآن، حاول بعد قليل."
             code >= 500 ->
-                "خادم قوقل مشغول الآن، حاول بعد دقائق."
-            else -> "حدث خطأ في الخادم (رمز $code)، حاول مجددًا."
+                "الخدمة مشغولة الآن، حاول بعد دقائق."
+            else -> "حدث خطأ، حاول مجددًا."
         }
     }
 }

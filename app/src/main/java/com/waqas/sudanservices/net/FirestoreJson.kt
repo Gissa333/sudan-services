@@ -1,5 +1,7 @@
 package com.waqas.sudanservices.net
 
+import com.waqas.sudanservices.data.Member
+import com.waqas.sudanservices.data.MemberStatus
 import com.waqas.sudanservices.data.Order
 import com.waqas.sudanservices.data.OrderLine
 import com.waqas.sudanservices.data.OrderStatus
@@ -174,6 +176,56 @@ object FirestoreJson {
             cancelled = fields["cancelled"] as? Boolean ?: false,
             serverId = serverId
         )
+
+
+    // ---------- مستند العضو users/{uid} ----------
+
+    /**
+     * حقول إنشاء مستند العضو عند أول دخول. الحالة والدور ثابتان
+     * هنا (active/member) ولا يملك العميل تغييرهما بعد ذلك.
+     */
+    fun memberToFields(member: Member): Map<String, Any?> = linkedMapOf(
+        "email" to member.email,
+        "name" to member.name,
+        "phone" to member.phone,
+        "district" to member.district,
+        "status" to MemberStatus.ACTIVE.serverValue,
+        "role" to Member.ROLE_MEMBER,
+        "createdAt" to member.createdAt,
+        "lastLoginAt" to member.lastLoginAt
+    )
+
+    fun memberFromFields(fields: Map<String, Any?>, uid: String): Member = Member(
+        uid = uid,
+        email = fields["email"]?.toString() ?: "",
+        name = fields["name"]?.toString() ?: "",
+        phone = fields["phone"]?.toString() ?: "",
+        district = fields["district"]?.toString() ?: "",
+        status = MemberStatus.fromServer(fields["status"]?.toString()),
+        role = fields["role"]?.toString()?.ifBlank { Member.ROLE_MEMBER }
+            ?: Member.ROLE_MEMBER,
+        createdAt = (fields["createdAt"] as? Number)?.toLong() ?: 0L,
+        lastLoginAt = (fields["lastLoginAt"] as? Number)?.toLong() ?: 0L
+    )
+
+    /**
+     * الحقول الوحيدة التي يحدّثها العميل في مستنده: بياناته ووقت
+     * آخر دخول. لا status ولا role ولا email إطلاقًا.
+     * القيم الفارغة لا تمسح بيانات محفوظة من قبل.
+     */
+    fun memberProfilePatch(
+        name: String,
+        phone: String,
+        district: String,
+        lastLoginAt: Long
+    ): Map<String, Any?> {
+        val patch = linkedMapOf<String, Any?>()
+        if (name.isNotBlank()) patch["name"] = name
+        if (phone.isNotBlank()) patch["phone"] = phone
+        if (district.isNotBlank()) patch["district"] = district
+        patch["lastLoginAt"] = lastLoginAt
+        return patch
+    }
 
     /** جسم استعلام runQuery لجلب مستندات المستخدم وحده من مجموعة. */
     fun ownerQueryBody(collection: String, ownerId: String): JSONObject {

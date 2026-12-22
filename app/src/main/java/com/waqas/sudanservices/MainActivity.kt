@@ -25,6 +25,8 @@ import android.widget.Toast
 import com.waqas.sudanservices.data.Cart
 import com.waqas.sudanservices.data.Catalog
 import com.waqas.sudanservices.data.LocalStore
+import com.waqas.sudanservices.data.MemberLogic
+import com.waqas.sudanservices.data.MemberStatus
 import com.waqas.sudanservices.data.Order
 import com.waqas.sudanservices.data.OrderLine
 import com.waqas.sudanservices.data.OrderStatus
@@ -37,7 +39,6 @@ import com.waqas.sudanservices.data.ServiceType
 import com.waqas.sudanservices.data.Store
 import com.waqas.sudanservices.data.TripDirection
 import com.waqas.sudanservices.net.FirebaseClient
-import com.waqas.sudanservices.net.FirebaseConfig
 import com.waqas.sudanservices.net.FirebaseException
 import com.waqas.sudanservices.ui.Design
 import com.waqas.sudanservices.ui.IconDrawable
@@ -53,8 +54,8 @@ import java.util.concurrent.Executors
 
 /**
  * «خدماتنا» — تطبيق خدمات سوداني: توصيل مقاضي وطلبات بقالات ومطاعم،
- * ترحيل مدارس، طرود، صيدلية، وخدمات منزلية. مرتبط بخادم قوقل Firebase
- * عبر REST عند تعبئة ثوابت FirebaseConfig، ويعمل كاملًا محليًا دونها.
+ * ترحيل مدارس، طرود، صيدلية، وخدمات منزلية. الخادم خاص ومدمج
+ * داخليًا ولا يظهر للعميل ولا يُعدَّل من الواجهة.
  */
 class MainActivity : Activity() {
 
@@ -71,6 +72,9 @@ class MainActivity : Activity() {
     private val navItems = mutableMapOf<Tab, LinearLayout>()
     private var currentTab: Tab = Tab.HOME
     private val stack = mutableListOf<() -> View>()
+    /** حالة العضو كما حددتها الإدارة؛ التجميد يمنع الطلبات والحجوزات. */
+    private var memberStatus: MemberStatus = MemberStatus.UNKNOWN
+    private var memberDeleted: Boolean = false
     private val executor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -79,6 +83,7 @@ class MainActivity : Activity() {
         local = LocalStore(this)
         profile = local.loadProfile()
         settings = local.loadSettings()
+        memberStatus = settings.memberStatus
         orders = local.loadOrders()
         bookings = local.loadBookings()
 
@@ -97,6 +102,8 @@ class MainActivity : Activity() {
         root.addView(bottomNav())
         setContentView(root)
         replaceRoot(Tab.HOME) { homeScreen() }
+        // فحص حالة العضو عند بدء التطبيق إن وجدت جلسة.
+        if (settings.isSignedIn) checkMemberStatus()
     }
 
     @Deprecated("Deprecated in Java")
@@ -128,6 +135,18 @@ class MainActivity : Activity() {
     private fun refresh() = render()
 
     private fun render() {
+        if (memberDeleted || MemberLogic.isFrozen(memberStatus)) {
+            content.removeAllViews()
+            content.addView(
+                frozenScreen(),
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+            updateNavHighlight()
+            return
+        }
         val builder = stack.lastOrNull() ?: return
         content.removeAllViews()
         content.addView(
@@ -407,13 +426,6 @@ class MainActivity : Activity() {
     private fun formatDate(millis: Long): String =
         SimpleDateFormat("yyyy/MM/dd — HH:mm", Locale.US).format(Date(millis))
 
-    /** شارة الوضع التجريبي: تظهر فقط إن لم تُعبَّأ ثوابت الخادم. */
-    private fun demoBadge(): TextView = tv("الوضع التجريبي — الطلبات تُحفظ على الجهاز", 12f, Design.GOLD_DEEP, bold = true).apply {
-        background = Design.pill(this@MainActivity, Design.GOLD_SOFT, Design.GOLD)
-        setPadding(dp(12), dp(6), dp(12), dp(6))
-        gravity = Gravity.CENTER
-    }
-
     private fun statusChip(status: OrderStatus): TextView {
         val (bg, fg) = when (status) {
             OrderStatus.REVIEW -> Design.GOLD_SOFT to Design.GOLD_DEEP
@@ -435,7 +447,7 @@ class MainActivity : Activity() {
             val error = try {
                 work()
             } catch (e: FirebaseException) {
-                e.message ?: "حدث خطأ في الخادم."
+                e.message ?: "حدث خطأ، حاول مجددًا."
             } catch (e: Exception) {
                 "حدث خطأ غير متوقع، حاول مجددًا."
             }
@@ -490,10 +502,6 @@ class MainActivity : Activity() {
         header.addView(tv(greeting, 16f, Color.WHITE, bold = true))
         val areaLabel = profile.area.ifBlank { "الخرطوم — أم درمان — بحري" }
         header.addView(tv("التوصيل إلى: $areaLabel", 13f, Design.withAlpha(Color.WHITE, 200)))
-        if (!settings.isConfigured) {
-            header.addView(spacer(10))
-            header.addView(demoBadge(), fullWidth(demoBadge()))
-        }
         page.addView(header)
 
         val body = pageColumn()
@@ -1097,30 +1105,28 @@ class MainActivity : Activity() {
         return page
     }
 
-    /** يحفظ الطلب محليًا فورًا ويرسله لخادم قوقل إن كان العميل مسجلًا. */
+    /** يحفظ الطلب ويرسله لحساب العميل إن كان مسجلًا. */
     private fun submitOrder(order: Order) {
+        if (!canPlaceOrdersOrWarn()) return
         orders.add(0, order)
         local.saveOrders(orders)
-        when {
-            settings.isSignedIn -> {
-                toast("استلمنا طلبك، جارٍ إرساله إلى الخادم…")
-                runAsync({
-                    val serverId = FirebaseClient(settings).createOrder(order)
-                    order.serverId = serverId
-                    local.saveSettings(settings)
-                    local.saveOrders(orders)
-                    null
-                }) { error ->
-                    if (error == null) {
-                        toast("تم إرسال طلبك إلى الخادم بنجاح.")
-                    } else {
-                        toast("طلبك محفوظ على الجهاز، لكن تعذر إرساله للخادم: $error")
-                    }
+        if (settings.isSignedIn) {
+            toast("استلمنا طلبك، جارٍ تأكيده…")
+            runAsync({
+                val serverId = FirebaseClient(settings).createOrder(order)
+                order.serverId = serverId
+                local.saveSettings(settings)
+                local.saveOrders(orders)
+                null
+            }) { error ->
+                if (error == null) {
+                    toast("تم استلام طلبك بنجاح.")
+                } else {
+                    toast("طلبك محفوظ على الجهاز، وسنؤكده عند عودة الاتصال.")
                 }
             }
-            settings.isConfigured ->
-                toast("استلمنا طلبك وحفظناه على الجهاز. سجّل الدخول من حسابي لمزامنته مع الخادم.")
-            else -> toast("استلمنا طلبك في الوضع التجريبي، وحفظناه على الجهاز.")
+        } else {
+            toast("استلمنا طلبك وحفظناه على الجهاز. سجّل الدخول من حسابي لحفظه في حسابك.")
         }
         replaceRoot(Tab.ORDERS) { ordersScreen() }
     }
@@ -1283,11 +1289,6 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
         header.addView(headerRow)
-        if (!settings.isConfigured) {
-            header.addView(spacer(10))
-            val badge = demoBadge()
-            header.addView(badge, fullWidth(badge))
-        }
         page.addView(header)
 
         val body = pageColumn()
@@ -1428,7 +1429,7 @@ class MainActivity : Activity() {
 
         // حجوزاتي
         if (bookings.isNotEmpty()) {
-            body.addView(sectionTitle("حجوزاتي", "تحديث من الخادم") { refreshBookingsFromServer() })
+            body.addView(sectionTitle("حجوزاتي", "تحديث") { refreshBookings() })
             bookings.forEach { booking ->
                 body.addView(bookingCard(booking), fullWidth(bookingCard(booking), topMarginDp = 10))
             }
@@ -1491,7 +1492,7 @@ class MainActivity : Activity() {
                             local.saveSettings(settings)
                             null
                         }) { error ->
-                            if (error != null) toast("أُلغي على الجهاز، وتعذر تحديث الخادم: $error")
+                            if (error != null) toast("أُلغي على الجهاز، وسيُحدَّث حسابك عند عودة الاتصال.")
                         }
                     }
                     toast("تم إلغاء الحجز.")
@@ -1504,34 +1505,32 @@ class MainActivity : Activity() {
     }
 
     private fun submitBooking(booking: SchoolBooking) {
+        if (!canPlaceOrdersOrWarn()) return
         bookings.add(0, booking)
         local.saveBookings(bookings)
-        when {
-            settings.isSignedIn -> {
-                toast("استلمنا حجز الترحيل، جارٍ إرساله إلى الخادم…")
-                runAsync({
-                    booking.serverId = FirebaseClient(settings).createBooking(booking)
-                    local.saveSettings(settings)
-                    local.saveBookings(bookings)
-                    null
-                }) { error ->
-                    if (error == null) toast("تم إرسال الحجز إلى الخادم بنجاح.")
-                    else toast("الحجز محفوظ على الجهاز، وتعذر إرساله للخادم: $error")
-                }
+        if (settings.isSignedIn) {
+            toast("استلمنا حجز الترحيل، جارٍ تأكيده…")
+            runAsync({
+                booking.serverId = FirebaseClient(settings).createBooking(booking)
+                local.saveSettings(settings)
+                local.saveBookings(bookings)
+                null
+            }) { error ->
+                if (error == null) toast("تم استلام حجز الترحيل بنجاح.")
+                else toast("الحجز محفوظ على الجهاز، وسنؤكده عند عودة الاتصال.")
             }
-            settings.isConfigured ->
-                toast("استلمنا الحجز وحفظناه على الجهاز. سجّل الدخول من حسابي لمزامنته.")
-            else -> toast("استلمنا حجز الترحيل في الوضع التجريبي.")
+        } else {
+            toast("استلمنا حجز الترحيل وحفظناه على الجهاز. سجّل الدخول من حسابي لحفظه في حسابك.")
         }
         refresh()
     }
 
-    private fun refreshBookingsFromServer() {
+    private fun refreshBookings() {
         if (!settings.isSignedIn) {
-            toast("سجّل الدخول من حسابي أولًا لجلب حجوزات الخادم.")
+            toast("سجّل الدخول من حسابي أولًا.")
             return
         }
-        toast("جارٍ جلب الحجوزات من الخادم…")
+        toast("جارٍ تحديث حجوزاتك…")
         runAsync({
             val serverBookings = FirebaseClient(settings).fetchBookings()
             local.saveSettings(settings)
@@ -1543,7 +1542,7 @@ class MainActivity : Activity() {
             null
         }) { error ->
             if (error == null) {
-                toast("تم تحديث الحجوزات من الخادم.")
+                toast("تم تحديث حجوزاتك.")
                 refresh()
             } else {
                 toast(error)
@@ -1567,25 +1566,20 @@ class MainActivity : Activity() {
         header.addView(tv("طلباتي", 24f, Color.WHITE, bold = true))
         header.addView(
             tv(
-                when {
-                    settings.isSignedIn -> "طلباتك محفوظة على خادم قوقل وتتزامن مع جهازك"
-                    settings.isConfigured -> "سجّل الدخول من حسابي لمزامنة طلباتك مع الخادم"
-                    else -> "طلباتك محفوظة على هذا الجهاز"
+                if (settings.isSignedIn) {
+                    "طلباتك محفوظة في حسابك وتظهر على أي جهاز"
+                } else {
+                    "سجّل الدخول من حسابي لحفظ طلباتك في حسابك"
                 },
                 13f, Design.GOLD
             )
         )
-        if (!settings.isConfigured) {
-            header.addView(spacer(10))
-            val badge = demoBadge()
-            header.addView(badge, fullWidth(badge))
-        }
         page.addView(header)
 
         val body = pageColumn()
         if (settings.isSignedIn) {
-            val refreshButton = btn("تحديث الطلبات من الخادم", Design.BtnStyle.SOFT) {
-                refreshOrdersFromServer()
+            val refreshButton = btn("تحديث طلباتي", Design.BtnStyle.SOFT) {
+                refreshOrders()
             }
             body.addView(refreshButton, fullWidth(refreshButton, topMarginDp = 4))
         }
@@ -1758,7 +1752,7 @@ class MainActivity : Activity() {
         }
         linesCard.addView(
             tv(
-                if (order.serverId.isNotBlank()) "محفوظ على خادم قوقل" else "محفوظ على الجهاز",
+                if (order.serverId.isNotBlank()) "محفوظ في حسابك" else "محفوظ على الجهاز",
                 12f, Design.GOLD_DEEP, bold = true
             )
         )
@@ -1776,7 +1770,7 @@ class MainActivity : Activity() {
                             local.saveSettings(settings)
                             null
                         }) { error ->
-                            if (error != null) toast("أُلغي على الجهاز، وتعذر تحديث الخادم: $error")
+                            if (error != null) toast("أُلغي على الجهاز، وسيُحدَّث حسابك عند عودة الاتصال.")
                         }
                     }
                     toast("تم إلغاء الطلب.")
@@ -1796,12 +1790,12 @@ class MainActivity : Activity() {
         return page
     }
 
-    private fun refreshOrdersFromServer() {
+    private fun refreshOrders() {
         if (!settings.isSignedIn) {
             toast("سجّل الدخول من حسابي أولًا.")
             return
         }
-        toast("جارٍ جلب الطلبات من الخادم…")
+        toast("جارٍ تحديث طلباتك…")
         runAsync({
             val serverOrders = FirebaseClient(settings).fetchOrders()
             local.saveSettings(settings)
@@ -1813,7 +1807,7 @@ class MainActivity : Activity() {
             null
         }) { error ->
             if (error == null) {
-                toast("تم تحديث الطلبات من الخادم.")
+                toast("تم تحديث طلباتك.")
                 refresh()
             } else {
                 toast(error)
@@ -1821,7 +1815,7 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------- حسابي وإعدادات الخادم ----------
+    // ---------- حسابي ----------
 
     private fun accountScreen(): View {
         val page = LinearLayout(this).apply {
@@ -1837,19 +1831,14 @@ class MainActivity : Activity() {
         header.addView(tv("حسابي", 24f, Color.WHITE, bold = true))
         header.addView(
             tv(
-                when {
-                    settings.isSignedIn -> "مسجل الدخول: ${settings.email}"
-                    settings.isConfigured -> "الخادم جاهز، سجّل الدخول لمزامنة طلباتك"
-                    else -> "بياناتك محفوظة على جهازك"
+                if (settings.isSignedIn) {
+                    "مسجل الدخول: ${settings.email}"
+                } else {
+                    "سجّل الدخول لحفظ طلباتك وحجوزاتك في حسابك"
                 },
                 13f, Design.GOLD
             )
         )
-        if (!settings.isConfigured) {
-            header.addView(spacer(10))
-            val badge = demoBadge()
-            header.addView(badge, fullWidth(badge))
-        }
         page.addView(header)
 
         val body = pageColumn()
@@ -1874,138 +1863,76 @@ class MainActivity : Activity() {
             profile.area = Catalog.areas[areaSpinner.selectedItemPosition]
             profile.address = addressInput.text.toString().trim()
             local.saveProfile(profile)
+            if (settings.isSignedIn) {
+                runAsync({
+                    FirebaseClient(settings).updateMemberProfile(profile)
+                    local.saveSettings(settings)
+                    null
+                }) { /* الحفظ المحلي تم؛ المزامنة تحاول مجددًا لاحقًا */ }
+            }
             toast("تم حفظ بياناتك، وستُملأ تلقائيًا في طلباتك الجاية.")
         }
         profileCard.addView(saveProfileButton, fullWidth(saveProfileButton, topMarginDp = 14))
         body.addView(profileCard, fullWidth(profileCard))
 
-        // خادم قوقل Firebase
-        body.addView(sectionTitle("خادم قوقل Firebase"))
-        val serverCard = cardBox()
-        when {
-            settings.isSignedIn -> {
-                serverCard.addView(
-                    tv("متصل بالخادم ومسجل الدخول", 15f, Design.GREEN, bold = true)
-                )
-                serverCard.addView(
-                    tv(
-                        "طلباتك وحجوزاتك تُحفظ في Cloud Firestore على حسابك ${settings.email}، " +
-                            "وكل مستخدم يرى طلباته وحده.",
-                        13f, Design.MUTED
-                    )
-                )
-                val signOutButton = btn("تسجيل الخروج", Design.BtnStyle.GHOST) {
-                    FirebaseClient(settings).signOut()
-                    local.saveSettings(settings)
-                    toast("تم تسجيل الخروج. طلباتك على الجهاز باقية.")
-                    refresh()
-                }
-                serverCard.addView(signOutButton, fullWidth(signOutButton, topMarginDp = 12))
-            }
-            settings.isConfigured -> {
-                serverCard.addView(
-                    tv("الخادم مدمج وجاهز", 15f, Design.GREEN, bold = true)
-                )
-                serverCard.addView(
-                    tv(
-                        "أنشئ حسابًا أو سجّل الدخول بالبريد حتى تُحفظ طلباتك وحجوزاتك " +
-                            "على خادم قوقل وتظهر على أي جهاز.",
-                        13f, Design.MUTED
-                    )
-                )
-                val emailInput = input(
-                    "البريد الإلكتروني", settings.email,
-                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
-                )
-                serverCard.addView(emailInput, fullWidth(emailInput, topMarginDp = 12))
-                val passwordInput = input(
-                    "كلمة المرور (6 أحرف على الأقل)", "",
-                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                )
-                serverCard.addView(passwordInput, fullWidth(passwordInput, topMarginDp = 10))
-                val authRow = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    layoutDirection = View.LAYOUT_DIRECTION_RTL
-                }
-                val signInButton = btn("تسجيل الدخول") {
-                    authenticate(emailInput, passwordInput, signUp = false)
-                }
-                val signUpButton = btn("إنشاء حساب", Design.BtnStyle.ACCENT) {
-                    authenticate(emailInput, passwordInput, signUp = true)
-                }
-                authRow.addView(
-                    signInButton,
-                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                )
-                val signUpParams = LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-                )
-                signUpParams.marginStart = dp(10)
-                authRow.addView(signUpButton, signUpParams)
-                serverCard.addView(authRow, fullWidth(authRow, topMarginDp = 12))
-            }
-            else -> {
-                serverCard.addView(tv("الوضع التجريبي المحلي", 15f, Design.GOLD_DEEP, bold = true))
-                serverCard.addView(
-                    tv(
-                        "ثوابت خادم Firebase لم تُعبَّأ بعد في ملف FirebaseConfig، لذا يعمل " +
-                            "التطبيق كاملًا على الجهاز: الطلبات والحجوزات تُحفظ محليًا. " +
-                            "بعد تعبئة الثوابت وبناء النسخة سيتصل بالخادم مباشرة دون أي إدخال من العميل.",
-                        13f, Design.MUTED
-                    )
-                )
-            }
-        }
-
-        // إعدادات متقدمة: تجاوز اختياري للثوابت المدمجة
-        val advancedBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-            visibility = View.GONE
-        }
-        val advancedToggle = tv("إعدادات متقدمة للخادم", 13f, Design.GREEN, bold = true).apply {
-            setPadding(0, dp(14), 0, dp(6))
-            Design.pressable(this)
-            setOnClickListener {
-                advancedBox.visibility =
-                    if (advancedBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-            }
-        }
-        serverCard.addView(advancedToggle)
-        advancedBox.addView(
-            tv(
-                "اترك الحقلين فارغين لاستعمال الثوابت المدمجة في التطبيق. " +
-                    "التجاوز هنا للتجربة أو نقل المشروع فقط.",
-                12f, Design.MUTED
+        // حسابك في خدماتنا
+        body.addView(sectionTitle("حسابك في خدماتنا"))
+        val accountCard = cardBox()
+        if (settings.isSignedIn) {
+            accountCard.addView(
+                tv("أهلًا بيك، أنت مسجل الدخول", 15f, Design.GREEN, bold = true)
             )
-        )
-        val projectInput = input(
-            "Project ID (تجاوز اختياري)",
-            if (settings.projectId == FirebaseConfig.PROJECT_ID) "" else settings.projectId
-        )
-        advancedBox.addView(projectInput, fullWidth(projectInput, topMarginDp = 8))
-        val apiKeyInput = input(
-            "Web API Key (تجاوز اختياري)",
-            if (settings.apiKey == FirebaseConfig.WEB_API_KEY) "" else settings.apiKey
-        )
-        advancedBox.addView(apiKeyInput, fullWidth(apiKeyInput, topMarginDp = 8))
-        val saveServerButton = btn("حفظ إعدادات الخادم", Design.BtnStyle.SOFT) {
-            val project = projectInput.text.toString().trim()
-            val apiKey = apiKeyInput.text.toString().trim()
-            settings.projectId = project.ifBlank { FirebaseConfig.PROJECT_ID }
-            settings.apiKey = apiKey.ifBlank { FirebaseConfig.WEB_API_KEY }
-            // تغيير المشروع يبطل الجلسة الحالية.
-            FirebaseClient(settings).signOut()
-            local.saveSettings(settings)
-            toast(
-                if (settings.isConfigured) "تم حفظ إعدادات الخادم. سجّل الدخول الآن."
-                else "لا توجد إعدادات خادم، سيعمل التطبيق بالوضع التجريبي."
+            accountCard.addView(
+                tv(
+                    "طلباتك وحجوزاتك محفوظة في حسابك ${settings.email}، " +
+                        "وتظهر لك من أي جهاز تسجل منه.",
+                    13f, Design.MUTED
+                )
             )
-            refresh()
+            val signOutButton = btn("تسجيل الخروج", Design.BtnStyle.GHOST) {
+                signOut()
+            }
+            accountCard.addView(signOutButton, fullWidth(signOutButton, topMarginDp = 12))
+        } else {
+            accountCard.addView(
+                tv(
+                    "أنشئ حسابًا أو سجّل الدخول لتحفظ طلباتك وحجوزاتك " +
+                        "وتتابعها من أي جهاز.",
+                    13f, Design.MUTED
+                )
+            )
+            val emailInput = input(
+                "البريد الإلكتروني", settings.email,
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+            )
+            accountCard.addView(emailInput, fullWidth(emailInput, topMarginDp = 12))
+            val passwordInput = input(
+                "كلمة المرور (6 أحرف على الأقل)", "",
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            )
+            accountCard.addView(passwordInput, fullWidth(passwordInput, topMarginDp = 10))
+            val authRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
+            }
+            val signInButton = btn("تسجيل الدخول") {
+                authenticate(emailInput, passwordInput, signUp = false)
+            }
+            val signUpButton = btn("إنشاء حساب", Design.BtnStyle.ACCENT) {
+                authenticate(emailInput, passwordInput, signUp = true)
+            }
+            authRow.addView(
+                signInButton,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            val signUpParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+            signUpParams.marginStart = dp(10)
+            authRow.addView(signUpButton, signUpParams)
+            accountCard.addView(authRow, fullWidth(authRow, topMarginDp = 12))
         }
-        advancedBox.addView(saveServerButton, fullWidth(saveServerButton, topMarginDp = 10))
-        serverCard.addView(advancedBox)
-        body.addView(serverCard, fullWidth(serverCard))
+        body.addView(accountCard, fullWidth(accountCard))
 
         // حول التطبيق وحقوق الملكية
         body.addView(sectionTitle("حول التطبيق"))
@@ -2022,7 +1949,7 @@ class MainActivity : Activity() {
             setPadding(dp(12), 0, 0, 0)
         }
         aboutTexts.addView(tv("خدماتنا — تطبيق خدمات سوداني", 15f, Design.INK, bold = true))
-        aboutTexts.addView(tv("الإصدار 1.0.0", 12f, Design.MUTED))
+        aboutTexts.addView(tv("الإصدار 1.1.0", 12f, Design.MUTED))
         aboutRow.addView(
             aboutTexts,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -2044,6 +1971,106 @@ class MainActivity : Activity() {
         return page
     }
 
+    /** شاشة التجميد/الحذف: تمنع الطلبات والحجوزات حتى قرار الإدارة. */
+    private fun frozenScreen(): View {
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            gravity = Gravity.CENTER
+            setPadding(dp(28), dp(28), dp(28), dp(28))
+        }
+        page.addView(
+            iconBadge(IconType.USER, Design.RED_SOFT, Design.RED, 84).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(84), dp(84)).apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                }
+            }
+        )
+        page.addView(spacer(18))
+        page.addView(
+            tv(
+                if (memberDeleted) MemberLogic.DELETED_MESSAGE
+                else MemberLogic.FROZEN_MESSAGE,
+                18f, Design.INK, bold = true
+            ).apply { gravity = Gravity.CENTER }
+        )
+        page.addView(spacer(10))
+        page.addView(
+            tv(
+                "لا يمكن إتمام طلبات أو حجوزات جديدة الآن. " +
+                    "طلباتك السابقة محفوظة كما هي.",
+                14f, Design.MUTED
+            ).apply { gravity = Gravity.CENTER }
+        )
+        val recheckButton = btn("تحقق مجددًا", Design.BtnStyle.SOFT) {
+            checkMemberStatus(showResult = true)
+        }
+        page.addView(recheckButton, fullWidth(recheckButton, topMarginDp = 24))
+        val signOutButton = btn("تسجيل الخروج", Design.BtnStyle.GHOST) {
+            signOut()
+        }
+        page.addView(signOutButton, fullWidth(signOutButton, topMarginDp = 10))
+        return page
+    }
+
+    private fun signOut() {
+        FirebaseClient(settings).signOut()
+        local.saveSettings(settings)
+        memberStatus = MemberStatus.UNKNOWN
+        memberDeleted = false
+        toast("تم تسجيل الخروج. طلباتك على الجهاز باقية.")
+        replaceRoot(Tab.ACCOUNT) { accountScreen() }
+    }
+
+    /** بوابة الطلبات والحجوزات: المجمّد والمحذوف لا يكملان. */
+    private fun canPlaceOrdersOrWarn(): Boolean {
+        return when {
+            memberDeleted -> {
+                toast(MemberLogic.DELETED_MESSAGE)
+                false
+            }
+            !MemberLogic.canPlaceOrders(memberStatus) -> {
+                toast(MemberLogic.FROZEN_MESSAGE)
+                refresh()
+                false
+            }
+            else -> true
+        }
+    }
+
+    /**
+     * يزامن مستند العضو ويقرأ حالته من الإدارة. تعذر الاتصال
+     * لا يحبس العميل؛ تبقى آخر حالة معروفة.
+     */
+    private fun checkMemberStatus(showResult: Boolean = false) {
+        if (!settings.isSignedIn) return
+        runAsync({
+            val member = FirebaseClient(settings).syncMember(
+                profile, local.wasMemberRegistered(settings.uid)
+            )
+            if (member != null) {
+                local.markMemberRegistered(settings.uid)
+                memberStatus = member.status
+                memberDeleted = false
+            } else {
+                memberDeleted = true
+            }
+            local.saveSettings(settings)
+            null
+        }) { error ->
+            if (error == null) {
+                if (showResult && !memberDeleted &&
+                    !MemberLogic.isFrozen(memberStatus)
+                ) {
+                    toast("حسابك يعمل من جديد، أهلًا بيك.")
+                }
+                refresh()
+            } else if (showResult) {
+                toast(error)
+            }
+        }
+    }
+
     private fun authenticate(emailInput: EditText, passwordInput: EditText, signUp: Boolean) {
         val email = emailInput.text.toString().trim()
         val password = passwordInput.text.toString()
@@ -2053,15 +2080,28 @@ class MainActivity : Activity() {
             password.length < 6 ->
                 toast("كلمة المرور 6 أحرف على الأقل.")
             else -> {
-                toast(if (signUp) "جارٍ إنشاء حسابك على خادم قوقل…" else "جارٍ تسجيل الدخول…")
+                toast(if (signUp) "جارٍ إنشاء حسابك…" else "جارٍ تسجيل الدخول…")
                 runAsync({
                     val client = FirebaseClient(settings)
                     if (signUp) client.signUp(email, password) else client.signIn(email, password)
+                    // إنشاء/تحديث مستند العضو وقراءة حالته من الإدارة.
+                    val member = client.syncMember(
+                        profile, local.wasMemberRegistered(settings.uid)
+                    )
+                    if (member != null) {
+                        local.markMemberRegistered(settings.uid)
+                        memberStatus = member.status
+                        memberDeleted = false
+                    } else {
+                        memberDeleted = true
+                    }
                     local.saveSettings(settings)
                     null
                 }) { error ->
                     if (error == null) {
-                        toast("أهلًا بيك، تم تسجيل الدخول وربط طلباتك بالخادم.")
+                        if (!memberDeleted && !MemberLogic.isFrozen(memberStatus)) {
+                            toast("أهلًا بيك، تم تسجيل الدخول.")
+                        }
                         refresh()
                     } else {
                         toast(error)
@@ -2070,4 +2110,5 @@ class MainActivity : Activity() {
             }
         }
     }
+
 }

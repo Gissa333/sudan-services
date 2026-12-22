@@ -1,29 +1,94 @@
 rules_version = '2';
 
-// قواعد أمان Cloud Firestore لتطبيق «خدماتنا»
+// قواعد أمان قاعدة بيانات تطبيق «خدماتنا»
 // © 2026 وقاص عباس جاويش التوم — جميع الحقوق محفوظة.
 //
-// الفكرة: كل مستخدم مسجل يقرأ ويكتب طلباته وحجوزاته وحده،
-// لأن كل مستند يحمل ownerId يساوي معرّف حسابه في Firebase Auth.
+// الخادم خاص ومدمج داخليًا في التطبيق؛ هذه القواعد هي الحماية:
+// - كل عضو يقرأ مستنده في users وطلباته وحجوزاته وحده.
+// - العميل ينشئ مستنده بحالة active ودور member فقط، ويحدّث
+//   بياناته الشخصية ووقت آخر دخول دون تغيير status أو role
+//   أو email إطلاقًا.
+// - العضو المجمّد (status == "frozen") لا ينشئ طلبات ولا حجوزات.
+// - الأدمن (role == "admin" في مستنده، يعيّنه صاحب التطبيق من
+//   وحدة التحكم) يدير الأعضاء والطلبات والحجوزات من تطبيق الأدمن
+//   القادم: تجميد وفك تجميد وحذف الأعضاء وغيره.
 // انسخ هذا الملف إلى Firebase Console ← Firestore Database ← Rules ← Publish.
 
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function memberPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function memberDocExists() {
+      return signedIn() && exists(memberPath());
+    }
+
+    // عضو فعّال غير مجمّد: شرط إنشاء أي طلب أو حجز.
+    function memberActive() {
+      return memberDocExists()
+        && get(memberPath()).data.status == 'active';
+    }
+
+    // الأدمن يعيّنه صاحب التطبيق يدويًا في مستند عضوه.
+    function isAdmin() {
+      return memberDocExists()
+        && get(memberPath()).data.role == 'admin';
+    }
+
+    // مستندات الأعضاء: يديرها الأدمن، والعميل يقرأ مستنده فقط
+    match /users/{userId} {
+      allow get: if signedIn()
+        && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+      allow create: if signedIn()
+        && request.auth.uid == userId
+        && request.resource.data.status == 'active'
+        && request.resource.data.role == 'member'
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.keys().hasOnly(
+          ['email', 'name', 'phone', 'district', 'status', 'role',
+           'createdAt', 'lastLoginAt']);
+      allow update: if isAdmin()
+        || (signedIn()
+          && request.auth.uid == userId
+          && request.resource.data.status == resource.data.status
+          && request.resource.data.role == resource.data.role
+          && request.resource.data.email == resource.data.email
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['name', 'phone', 'district', 'lastLoginAt']));
+      allow delete: if isAdmin();
+    }
+
     // طلبات المقاضي والمطاعم والخدمات السريعة
     match /orders/{orderId} {
-      allow create: if request.auth != null
+      allow create: if signedIn()
+        && memberActive()
         && request.resource.data.ownerId == request.auth.uid;
-      allow read, update, delete: if request.auth != null
-        && resource.data.ownerId == request.auth.uid;
+      allow read, delete: if signedIn()
+        && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow update: if isAdmin()
+        || (signedIn()
+          && resource.data.ownerId == request.auth.uid
+          && request.resource.data.ownerId == resource.data.ownerId);
     }
 
     // حجوزات ترحيل المدارس
     match /school_bookings/{bookingId} {
-      allow create: if request.auth != null
+      allow create: if signedIn()
+        && memberActive()
         && request.resource.data.ownerId == request.auth.uid;
-      allow read, update, delete: if request.auth != null
-        && resource.data.ownerId == request.auth.uid;
+      allow read, delete: if signedIn()
+        && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow update: if isAdmin()
+        || (signedIn()
+          && resource.data.ownerId == request.auth.uid
+          && request.resource.data.ownerId == resource.data.ownerId);
     }
 
     // كل ما عدا ذلك مغلق تمامًا
