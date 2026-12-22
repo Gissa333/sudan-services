@@ -141,7 +141,13 @@ data class Order(
     var courierLat: Double = 0.0,
     var courierLng: Double = 0.0,
     var courierUpdatedAt: Long = 0L,
-    var courierArrivedAt: Long = 0L
+    var courierArrivedAt: Long = 0L,
+    // صورتا إثبات الاستلام والتسليم كما يكتبهما المندوب المسند في
+    // الطلب: Base64 لصورة JPEG ووقت كل صورة millis، فارغة/صفر قبلها
+    var pickupPhoto: String = "",
+    var pickupPhotoAt: Long = 0L,
+    var deliveryPhoto: String = "",
+    var deliveryPhotoAt: Long = 0L
 ) {
     /** طلب من مقدم خدمة حقيقي على الخادم، لا من البيانات التجريبية. */
     val isRealProviderOrder: Boolean get() = providerId.isNotBlank()

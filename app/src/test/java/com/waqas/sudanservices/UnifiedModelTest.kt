@@ -137,6 +137,10 @@ class UnifiedModelTest {
         val order = realOrder(OrderStatus.ON_THE_WAY).apply {
             pickedUpAt = 1_700_000_660_000L
             onTheWayAt = 1_700_000_700_000L
+            pickupPhoto = "cGlja3VwLWpwZWc="
+            pickupPhotoAt = 1_700_000_660_000L
+            deliveryPhoto = "ZGVsaXZlcnktanBlZw=="
+            deliveryPhotoAt = 1_700_000_900_000L
         }
         val fields = FirestoreJson.orderToFields(order, "customer-uid-1")
         // كل حقول النموذج الموحد مكتوبة بقيمها وأنواعها.
@@ -153,6 +157,10 @@ class UnifiedModelTest {
         assertEquals("on_the_way", fields["status"])
         assertEquals("courier-uid-1", fields["courierId"])
         assertEquals(15.60, fields["courierLat"] as Double, 0.0001)
+        assertEquals("cGlja3VwLWpwZWc=", fields["pickupPhoto"])
+        assertEquals(1_700_000_660_000L, fields["pickupPhotoAt"])
+        assertEquals("ZGVsaXZlcnktanBlZw==", fields["deliveryPhoto"])
+        assertEquals(1_700_000_900_000L, fields["deliveryPhotoAt"])
 
         val decoded = FirestoreJson.decodeFields(FirestoreJson.encodeFields(fields))
         val restored = FirestoreJson.orderFromFields(decoded, "doc-1")
@@ -167,6 +175,10 @@ class UnifiedModelTest {
         assertEquals(order.readyAt, restored.readyAt)
         assertEquals(order.pickedUpAt, restored.pickedUpAt)
         assertEquals(order.onTheWayAt, restored.onTheWayAt)
+        assertEquals(order.pickupPhoto, restored.pickupPhoto)
+        assertEquals(order.pickupPhotoAt, restored.pickupPhotoAt)
+        assertEquals(order.deliveryPhoto, restored.deliveryPhoto)
+        assertEquals(order.deliveryPhotoAt, restored.deliveryPhotoAt)
         assertTrue(restored.isRealProviderOrder)
         assertTrue(restored.hasCourierLocation)
     }

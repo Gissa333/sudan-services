@@ -5,6 +5,8 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.location.Location
 import android.location.LocationListener
@@ -14,6 +16,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
+import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -563,6 +566,97 @@ class MainActivity : Activity() {
     private fun formatTime(millis: Long): String =
         SimpleDateFormat("HH:mm", Locale.US).format(Date(millis))
 
+    /**
+     * يفك صورة إثبات (Base64 JPEG كما كتبها المندوب في الطلب) بأمان:
+     * بيانات تالفة أو فارغة أو ضخمة تعيد null بدل الانهيار، والصورة
+     * الكبيرة تُصغَّر عند الفك حتى لا تستهلك ذاكرة زائدة. يقبل أيضًا
+     * بادئة data URI إن وُجدت. android.util.Base64 متاح منذ API 1
+     * فيعمل على minSdk 24 (بخلاف java.util.Base64 الذي يتطلب 26).
+     */
+    private fun decodeProofPhoto(base64: String): Bitmap? {
+        return try {
+            val trimmed = base64.trim()
+            val cleaned = trimmed.substringAfter("base64,", trimmed)
+                .replace(Regex("\\s"), "")
+            if (cleaned.isEmpty() || cleaned.length > MAX_PROOF_PHOTO_BASE64_CHARS) {
+                return null
+            }
+            val bytes = Base64.decode(cleaned, Base64.DEFAULT)
+            if (bytes.isEmpty()) return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (bounds.outWidth / sample > 1600 ||
+                bounds.outHeight / sample > 1600
+            ) {
+                sample *= 2
+            }
+            val options = BitmapFactory.Options().apply { inSampleSize = sample }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        } catch (e: Exception) {
+            null
+        } catch (e: OutOfMemoryError) {
+            null
+        }
+    }
+
+    /** حوار يعرض صورة الإثبات كبيرة عند لمسها في شاشة التتبع. */
+    private fun showProofPhotoDialog(title: String, bitmap: Bitmap) {
+        val image = ImageView(this).apply {
+            setImageBitmap(bitmap)
+            adjustViewBounds = true
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = title
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(image)
+            .setPositiveButton("إغلاق", null)
+            .show()
+    }
+
+    /**
+     * كتلة صورة إثبات واحدة: عنوانها وصورتها ووقتها، ولمس الصورة
+     * يكبّرها في حوار. null إن لم توجد صورة أصلًا، ونص مهذب إن
+     * وُجدت بياناتها لكن تعذّر فكها.
+     */
+    private fun proofPhotoBlock(title: String, base64: String, atMillis: Long): View? {
+        if (base64.isBlank()) return null
+        val block = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(0, dp(10), 0, 0)
+        }
+        block.addView(tv(title, 14f, Design.INK, bold = true))
+        val bitmap = decodeProofPhoto(base64)
+        if (bitmap != null) {
+            val image = ImageView(this).apply {
+                setImageBitmap(bitmap)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                contentDescription = title
+                background = Design.card(this@MainActivity, 14, Design.GREEN_SOFT)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(190)
+                ).apply { topMargin = dp(6) }
+                Design.pressable(this)
+                setOnClickListener { showProofPhotoDialog(title, bitmap) }
+            }
+            block.addView(image)
+            block.addView(
+                tv("اضغط الصورة لتكبيرها", 11f, Design.MUTED)
+                    .apply { gravity = Gravity.CENTER }
+            )
+        } else {
+            block.addView(tv("تعذّر عرض هذه الصورة.", 13f, Design.MUTED))
+        }
+        if (atMillis > 0L) {
+            block.addView(tv("وقت الصورة: ${formatDate(atMillis)}", 12f, Design.MUTED))
+        }
+        return block
+    }
+
     // ---------- مقدمو الخدمة الحقيقيون ----------
 
     /**
@@ -809,6 +903,8 @@ class MainActivity : Activity() {
         const val LOCATION_REQUEST_CODE = 42
         const val TRACKING_REFRESH_MILLIS = 15_000L
         const val KEEP_ALIVE_REFRESH_MILLIS = 15_000L
+        /** حد أمان لحجم Base64 صورة الإثبات (~3MB صورة) قبل الفك. */
+        const val MAX_PROOF_PHOTO_BASE64_CHARS = 4_000_000
     }
 
     // ---------- الشاشة الرئيسية ----------
@@ -2328,7 +2424,8 @@ class MainActivity : Activity() {
 
     /**
      * شاشة تتبع طلب واحد: خط مراحل عربي بأوقاتها، بيانات المقدم
-     * والمندوب، وخريطة مرسومة بموقع المقدم والعميل والمندوب الحي
+     * والمندوب وصورتا إثبات الاستلام والتسليم بوقتيهما عند وجودهما،
+     * وخريطة مرسومة بموقع المقدم والعميل والمندوب الحي
      * وخط المسار. تحديث يدوي وتلقائي كل 15 ثانية أثناء فتحها فقط.
      * تُفتح بالمعرّف حتى يعكس إعادة الرسم أحدث نسخة من الخادم.
      */
@@ -2513,6 +2610,22 @@ class MainActivity : Activity() {
                 )
             }
             body.addView(courierCard, fullWidth(courierCard, topMarginDp = 12))
+        }
+
+        // صورتا إثبات الاستلام والتسليم كما كتبهما المندوب في الطلب،
+        // مع وقت كل صورة ولمس للتكبير؛ تظهر كل واحدة عند وجودها فقط
+        val pickupProof = proofPhotoBlock(
+            "صورة إثبات الاستلام", order.pickupPhoto, order.pickupPhotoAt
+        )
+        val deliveryProof = proofPhotoBlock(
+            "صورة إثبات التسليم", order.deliveryPhoto, order.deliveryPhotoAt
+        )
+        if (pickupProof != null || deliveryProof != null) {
+            val proofCard = cardBox()
+            proofCard.addView(tv("صور الإثبات", 16f, Design.GREEN_DEEP, bold = true))
+            pickupProof?.let { proofCard.addView(it) }
+            deliveryProof?.let { proofCard.addView(it) }
+            body.addView(proofCard, fullWidth(proofCard, topMarginDp = 12))
         }
 
         // بيانات مقدم الخدمة
