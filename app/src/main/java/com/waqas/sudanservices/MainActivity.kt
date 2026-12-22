@@ -29,6 +29,7 @@ import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import com.waqas.sudanservices.data.Cart
+import com.waqas.sudanservices.data.CatalogRefreshLogic
 import com.waqas.sudanservices.data.Catalog
 import com.waqas.sudanservices.data.GeoPoint
 import com.waqas.sudanservices.data.LocalStore
@@ -81,14 +82,21 @@ class MainActivity : Activity() {
     private val cart = Cart()
     private var orders: MutableList<Order> = mutableListOf()
     private var bookings: MutableList<SchoolBooking> = mutableListOf()
-    /** مقدمو خدمة حقيقيون وأصنافهم من الخادم؛ فارغة قبل الدخول أو عند غيابهم. */
+    /** مقدمو خدمة حقيقيون وأصنافهم من الخادم؛ الكتالوج عام للقراءة. */
     private var providers: List<Provider> = emptyList()
     private var providerProducts: List<ProviderProduct> = emptyList()
-    private var providersLoadAttempted: Boolean = false
+    private var providersLoading: Boolean = false
+    private var providersLastSuccessAt: Long = 0L
+    /** بصمة آخر كتالوج معروض؛ لا إعادة رسم إن لم تتغير فعليًا. */
+    private var catalogFingerprint: Int? = null
+    /** جلب «طلباتي» جارٍ الآن فلا يتكرر متزامنًا مع نبضة أو زر. */
+    private var ordersLoading: Boolean = false
     /** نوع الشاشة الحالية لتحديثها عند وصول المقدمين دون إرباك العميل. */
     private var screenKind: String = "home"
     /** تحديث تتبع الطلب التلقائي أثناء فتح شاشته فقط. */
     private var trackingRunnable: Runnable? = null
+    /** نبضة الإبقاء حيًا أثناء الواجهة فقط؛ تُزال في onPause/onDestroy. */
+    private var keepAliveRunnable: Runnable? = null
     /** رد ملء موقع العميل بعد منح إذن الموقع. */
     private var pendingLocationFill: ((GeoPoint?) -> Unit)? = null
     private var locationListener: LocationListener? = null
@@ -127,31 +135,71 @@ class MainActivity : Activity() {
         root.addView(bottomNav())
         setContentView(root)
         replaceRoot(Tab.HOME) { homeScreen() }
-        // فحص حالة العضو عند بدء التطبيق إن وجدت جلسة،
-        // وقراءة مقدمي الخدمة الحقيقيين (تتطلب تسجيل الدخول).
+        // الكتالوج عام: يُقرأ دائمًا عند البدء دون تسجيل دخول،
+        // وفحص حالة العضو إن وجدت جلسة.
+        loadProviders()
         if (settings.isSignedIn) {
             checkMemberStatus()
-            loadProviders()
         }
     }
 
     override fun onResume() {
         super.onResume()
+        // العودة للتطبيق تحدّث الكتالوج (بحد 10 ثوانٍ من آخر نجاح)
+        // حتى تظهر أصناف أُضيفت أثناء غياب العميل.
+        loadProviders(force = true)
+        // نبضة الإبقاء حيًا ما دامت الواجهة ظاهرة فقط.
+        startKeepAlive()
         // العودة لشاشة التتبع تعيد تحديثها الحي بعد إيقافه في onPause.
         if (screenKind == "orderDetail") refresh()
     }
 
     override fun onPause() {
         super.onPause()
+        stopKeepAlive()
         stopTrackingAutoRefresh()
         stopLocationUpdates()
     }
 
     override fun onDestroy() {
+        stopKeepAlive()
         stopTrackingAutoRefresh()
         stopLocationUpdates()
+        // لا ردّ مؤجل يمسك النشاط بعد تدميره (تسرب Handler).
+        mainHandler.removeCallbacksAndMessages(null)
         executor.shutdownNow()
         super.onDestroy()
+    }
+
+    /**
+     * نبضة إبقاء حيًا كل 15 ثانية أثناء الواجهة: تحدّث كتالوج
+     * المقدمين والأصناف دائمًا، وقائمة «طلباتي» إن كانت مفتوحة
+     * ومسجلًا الدخول. تبدأ في onResume وتتوقف في onPause/onDestroy
+     * فلا عمل ولا تسرب في الخلفية. كل جلب محمي بعلم «جارٍ» فلا
+     * تحميلان متزامنان، والشاشة لا تُعاد رسمها إلا عند تغير
+     * بصمة البيانات فعليًا فلا وميض ولا قطع تمرير.
+     */
+    private fun startKeepAlive() {
+        stopKeepAlive()
+        val runnable = object : Runnable {
+            override fun run() {
+                // أُوقفت النبضة أو استُبدلت أو انتهى النشاط: لا عمل
+                // ولا إعادة جدولة.
+                if (keepAliveRunnable !== this || isFinishing || isDestroyed) return
+                loadProviders(force = true)
+                if (screenKind == "orders" && settings.isSignedIn) {
+                    refreshOrders(showResult = false)
+                }
+                mainHandler.postDelayed(this, KEEP_ALIVE_REFRESH_MILLIS)
+            }
+        }
+        keepAliveRunnable = runnable
+        mainHandler.postDelayed(runnable, KEEP_ALIVE_REFRESH_MILLIS)
+    }
+
+    private fun stopKeepAlive() {
+        keepAliveRunnable?.let { mainHandler.removeCallbacks(it) }
+        keepAliveRunnable = null
     }
 
     @Deprecated("Deprecated in Java")
@@ -504,7 +552,8 @@ class MainActivity : Activity() {
             } catch (e: Exception) {
                 "حدث خطأ غير متوقع، حاول مجددًا."
             }
-            mainHandler.post { done(error) }
+            // ردّ بعد تدمير النشاط لا يلمس واجهة ميتة ولا يمسكه.
+            mainHandler.post { if (!isDestroyed) done(error) }
         }
     }
 
@@ -517,26 +566,44 @@ class MainActivity : Activity() {
     // ---------- مقدمو الخدمة الحقيقيون ----------
 
     /**
-     * يقرأ مقدمي الخدمة وأصنافهم من الخادم بعد تسجيل الدخول.
-     * عند غيابهم أو تعذر الاتصال تبقى البيانات التجريبية احتياطًا
-     * بصمت، دون أي شارات تقنية تربك العميل.
+     * يقرأ مقدمي الخدمة وأصنافهم من الخادم؛ الكتالوج عام للقراءة
+     * فلا يشترط تسجيل الدخول. يُستدعى عند البدء والعودة للتطبيق
+     * ودخول الرئيسية وقوائم المتاجر والبحث ونبضة الإبقاء حيًا
+     * كل 15 ثانية، بحد 10 ثوانٍ من آخر تحميل ناجح ولا تحميلين
+     * متزامنين. البيانات تُبدَّل على الخيط الرئيسي، والشاشة لا
+     * تُعاد رسمها إلا إن تغيرت بصمة الكتالوج فعليًا. الفشل لا
+     * يقفل المحاولة التالية وتبقى البيانات الحالية أو التجريبية
+     * احتياطًا بصمت.
      */
     private fun loadProviders(force: Boolean = false) {
-        if (!settings.isSignedIn) return
-        if (providersLoadAttempted && !force) return
-        providersLoadAttempted = true
+        if (!CatalogRefreshLogic.shouldLoad(
+                System.currentTimeMillis(), providersLastSuccessAt,
+                force, providersLoading
+            )
+        ) return
+        providersLoading = true
+        var loaded: Pair<List<Provider>, List<ProviderProduct>>? = null
         runAsync({
-            val (loadedProviders, loadedProducts) =
-                FirebaseClient(settings).fetchProvidersAndProducts()
-            providers = loadedProviders
-            providerProducts = loadedProducts
+            loaded = FirebaseClient(settings).fetchProvidersAndProducts()
             local.saveSettings(settings)
             null
         }) { error ->
-            if (error == null && providers.isNotEmpty() &&
-                screenKind in listOf("home", "storeList", "search")
-            ) {
-                refresh()
+            providersLoading = false
+            val fresh = loaded
+            if (error == null && fresh != null) {
+                providersLastSuccessAt = System.currentTimeMillis()
+                val fingerprint =
+                    CatalogRefreshLogic.fingerprint(fresh.first, fresh.second)
+                val changed = fingerprint != catalogFingerprint
+                catalogFingerprint = fingerprint
+                providers = fresh.first
+                providerProducts = fresh.second
+                if (changed && screenKind in listOf(
+                        "home", "storeList", "search", "storeDetail"
+                    )
+                ) {
+                    refresh()
+                }
             }
         }
     }
@@ -741,12 +808,14 @@ class MainActivity : Activity() {
     private companion object {
         const val LOCATION_REQUEST_CODE = 42
         const val TRACKING_REFRESH_MILLIS = 15_000L
+        const val KEEP_ALIVE_REFRESH_MILLIS = 15_000L
     }
 
     // ---------- الشاشة الرئيسية ----------
 
     private fun homeScreen(): View {
         screenKind = "home"
+        loadProviders()
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
@@ -1067,6 +1136,7 @@ class MainActivity : Activity() {
 
     private fun searchResultsScreen(query: String): View {
         screenKind = "search"
+        loadProviders()
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
@@ -1126,6 +1196,7 @@ class MainActivity : Activity() {
 
     private fun storeListScreen(type: ServiceType): View {
         screenKind = "storeList"
+        loadProviders()
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
@@ -1157,8 +1228,17 @@ class MainActivity : Activity() {
         return page
     }
 
-    private fun storeDetailScreen(store: Store): View {
+    private fun storeDetailScreen(inputStore: Store): View {
         screenKind = "storeDetail"
+        // أحدث بيانات المقدم وأصنافه إن وصل تحديث بعد فتح الشاشة.
+        val freshProvider = inputStore.provider?.let { captured ->
+            providers.firstOrNull { it.id == captured.id } ?: captured
+        }
+        val store = if (freshProvider != null) {
+            providerStore(freshProvider)
+        } else {
+            inputStore
+        }
         val provider = store.provider
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1708,6 +1788,7 @@ class MainActivity : Activity() {
     // ---------- الخدمات السريعة ----------
 
     private fun homeServicesScreen(): View {
+        screenKind = "homeServices"
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
@@ -1758,6 +1839,7 @@ class MainActivity : Activity() {
     }
 
     private fun quickServiceScreen(type: ServiceType, specificTitle: String? = null): View {
+        screenKind = "quickService"
         val title = specificTitle ?: type.label
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1850,6 +1932,7 @@ class MainActivity : Activity() {
     // ---------- ترحيل المدارس ----------
 
     private fun schoolScreen(): View {
+        screenKind = "school"
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
@@ -2581,26 +2664,45 @@ class MainActivity : Activity() {
         return page
     }
 
-    private fun refreshOrders() {
+    /**
+     * يجلب طلباتي من الخادم ويدمجها مع المحلي وحده. الزر اليدوي
+     * يُظهر النتيجة، ونبضة الإبقاء حيًا صامتة تمامًا. لا جلبان
+     * متزامنان، والدمج على الخيط الرئيسي، وقائمة «طلباتي» لا
+     * تُعاد رسمها إلا إن تغيرت بصمتها فعليًا فلا ينقطع تمريرها.
+     */
+    private fun refreshOrders(showResult: Boolean = true) {
         if (!settings.isSignedIn) {
-            toast("سجّل الدخول من حسابي أولًا.")
+            if (showResult) toast("سجّل الدخول من حسابي أولًا.")
             return
         }
-        toast("جارٍ تحديث طلباتك…")
+        if (ordersLoading) {
+            if (showResult) toast("جارٍ تحديث طلباتك…")
+            return
+        }
+        ordersLoading = true
+        if (showResult) toast("جارٍ تحديث طلباتك…")
+        var serverOrders: List<Order>? = null
         runAsync({
-            val serverOrders = FirebaseClient(settings).fetchOrders()
+            serverOrders = FirebaseClient(settings).fetchOrders()
             local.saveSettings(settings)
-            val serverIds = serverOrders.map { it.id }.toSet()
-            val localOnly = orders.filter { it.id !in serverIds }
-            orders = (serverOrders + localOnly)
-                .sortedByDescending { it.createdAt }.toMutableList()
-            local.saveOrders(orders)
             null
         }) { error ->
-            if (error == null) {
-                toast("تم تحديث طلباتك.")
-                refresh()
-            } else {
+            ordersLoading = false
+            val fresh = serverOrders
+            if (error == null && fresh != null) {
+                val before = OrderLogic.listFingerprint(orders)
+                val serverIds = fresh.map { it.id }.toSet()
+                val localOnly = orders.filter { it.id !in serverIds }
+                orders = (fresh + localOnly)
+                    .sortedByDescending { it.createdAt }.toMutableList()
+                local.saveOrders(orders)
+                if (showResult) toast("تم تحديث طلباتك.")
+                if (screenKind == "orders" &&
+                    OrderLogic.listFingerprint(orders) != before
+                ) {
+                    refresh()
+                }
+            } else if (showResult && error != null) {
                 toast(error)
             }
         }
@@ -2609,6 +2711,7 @@ class MainActivity : Activity() {
     // ---------- حسابي ----------
 
     private fun accountScreen(): View {
+        screenKind = "account"
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
@@ -2764,6 +2867,7 @@ class MainActivity : Activity() {
 
     /** شاشة التجميد/الحذف: تمنع الطلبات والحجوزات حتى قرار الإدارة. */
     private fun frozenScreen(): View {
+        screenKind = "frozen"
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
@@ -2809,10 +2913,9 @@ class MainActivity : Activity() {
         local.saveSettings(settings)
         memberStatus = MemberStatus.UNKNOWN
         memberDeleted = false
-        // المقدمون الحقيقيون للمسجلين فقط؛ بعد الخروج تعود التجريبية.
-        providers = emptyList()
-        providerProducts = emptyList()
-        providersLoadAttempted = false
+        // الكتالوج عام للقراءة فيبقى ظاهرًا بعد الخروج أيضًا.
+        providersLastSuccessAt = 0L
+        loadProviders(force = true)
         stopTrackingAutoRefresh()
         toast("تم تسجيل الخروج. طلباتك على الجهاز باقية.")
         replaceRoot(Tab.ACCOUNT) { accountScreen() }

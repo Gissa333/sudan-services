@@ -124,9 +124,10 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // مقدمو الخدمة: يقرأهم كل مسجل، ويدير كل مقدم مستنده وحده.
+    // مقدمو الخدمة: كتالوج عام للقراءة حتى يتصفح العميل قبل
+    // تسجيل الدخول، ويدير كل مقدم مستنده وحده.
     match /providers/{providerId} {
-      allow get, list: if signedIn();
+      allow get, list: if true;
       allow create: if signedIn()
         && memberActive()
         && request.auth.uid == providerId
@@ -171,9 +172,9 @@ service cloud.firestore {
         || (signedIn() && resource.data.ownerId == request.auth.uid);
     }
 
-    // أصناف المقدمين: يقرأها كل مسجل، ويديرها مقدمها وحده.
+    // أصناف المقدمين: كتالوج عام للقراءة، ويديرها مقدمها وحده.
     match /products/{productId} {
-      allow get, list: if signedIn();
+      allow get, list: if true;
       allow create: if signedIn()
         && memberActive()
         && request.resource.data.providerId == request.auth.uid

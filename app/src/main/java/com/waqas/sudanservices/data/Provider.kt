@@ -95,3 +95,68 @@ data class ProviderProduct(
         description = description
     )
 }
+
+/**
+ * قرار إعادة تحميل كتالوج المقدمين: أول مرة دائمًا، وبعد نجاح
+ * لا إعادة قبل 10 ثوانٍ حتى مع force (نبضة الإبقاء حيًا كل
+ * 15 ثانية أثناء الواجهة، أو عودة للتطبيق، أو دخول شاشة)،
+ * ولا تحميلان متزامنان. حد العشر ثوانٍ أقصر من نبضة الخمس
+ * عشرة ثانية فلا تخنقها، ويمنع التكرار عند تقارب المحفزات.
+ * الفشل لا يحدّث وقت آخر نجاح فتتاح المحاولة التالية فورًا.
+ */
+object CatalogRefreshLogic {
+    const val MIN_INTERVAL_MILLIS = 10_000L
+
+    fun shouldLoad(
+        nowMillis: Long,
+        lastSuccessAtMillis: Long,
+        force: Boolean,
+        inFlight: Boolean
+    ): Boolean {
+        if (inFlight) return false
+        if (lastSuccessAtMillis <= 0L) return true
+        return nowMillis - lastSuccessAtMillis >= MIN_INTERVAL_MILLIS
+    }
+
+    /**
+     * بصمة الكتالوج المعروض: كل حقول المقدمين والأصناف التي
+     * تظهر للعميل أو تؤثر في الطلب، مرتبة بالمعرّف حتى لا يغيّر
+     * اختلاف ترتيب الخادم البصمة. طوابع الإنشاء والتحديث خارجها
+     * فلا تُعاد رسم الشاشة (ولا ينقطع التمرير) إن لم يتغير
+     * المعروض فعليًا.
+     */
+    fun fingerprint(
+        providers: List<Provider>,
+        products: List<ProviderProduct>
+    ): Int {
+        var hash = 17
+        for (provider in providers.sortedBy { it.id }) {
+            hash = 31 * hash + provider.id.hashCode()
+            hash = 31 * hash + provider.ownerId.hashCode()
+            hash = 31 * hash + provider.name.hashCode()
+            hash = 31 * hash + provider.type.hashCode()
+            hash = 31 * hash + provider.description.hashCode()
+            hash = 31 * hash + provider.district.hashCode()
+            hash = 31 * hash + provider.address.hashCode()
+            hash = 31 * hash + provider.phone.hashCode()
+            hash = 31 * hash + provider.deliveryFee.hashCode()
+            hash = 31 * hash + provider.minOrder.hashCode()
+            hash = 31 * hash + provider.open.hashCode()
+            hash = 31 * hash + provider.lat.hashCode()
+            hash = 31 * hash + provider.lng.hashCode()
+        }
+        hash = 31 * hash + products.size
+        for (product in products.sortedBy { it.id }) {
+            hash = 31 * hash + product.id.hashCode()
+            hash = 31 * hash + product.providerId.hashCode()
+            hash = 31 * hash + product.providerName.hashCode()
+            hash = 31 * hash + product.providerType.hashCode()
+            hash = 31 * hash + product.category.hashCode()
+            hash = 31 * hash + product.name.hashCode()
+            hash = 31 * hash + product.description.hashCode()
+            hash = 31 * hash + product.price.hashCode()
+            hash = 31 * hash + product.available.hashCode()
+        }
+        return hash
+    }
+}

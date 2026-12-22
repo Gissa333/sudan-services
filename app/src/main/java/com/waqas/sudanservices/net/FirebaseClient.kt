@@ -140,12 +140,12 @@ class FirebaseClient(private val settings: ServerSettings) {
     // ---------- مقدمو الخدمة الحقيقيون وأصنافهم ----------
 
     /**
-     * يقرأ مقدمي الخدمة وأصنافهم من الخادم. القواعد تتطلب عضوًا
-     * مسجلًا، لذا لا تُستدعى إلا بعد تسجيل الدخول. الأصناف غير
-     * المتاحة تُصفّى عند العرض، والمقدمون المفتوحون أولًا.
+     * يقرأ مقدمي الخدمة وأصنافهم من الخادم. الكتالوج عام للقراءة
+     * فيعمل دون تسجيل دخول، وإن وجدت جلسة يُجدَّد رمزها كالمعتاد.
+     * الأصناف غير المتاحة تُصفّى عند العرض، والمقدمون المفتوحون أولًا.
      */
     fun fetchProvidersAndProducts(): Pair<List<Provider>, List<ProviderProduct>> {
-        ensureFreshToken()
+        if (settings.isSignedIn) ensureFreshToken() else requireConfigured()
         val providers = queryCollection("providers", limit = 100)
             .map { (id, fields) -> FirestoreJson.providerFromFields(fields, id) }
             .filter { it.name.isNotBlank() }
@@ -300,7 +300,7 @@ class FirebaseClient(private val settings: ServerSettings) {
     private fun queryOwnDocuments(collection: String): List<Pair<String, Map<String, Any?>>> =
         runQuery(FirestoreJson.ownerQueryBody(collection, settings.uid))
 
-    /** استعلام مجموعة يقرأها كل مسجل دخول (providers وproducts). */
+    /** استعلام مجموعة عامة القراءة (providers وproducts). */
     private fun queryCollection(
         collection: String,
         limit: Int
@@ -309,7 +309,10 @@ class FirebaseClient(private val settings: ServerSettings) {
 
     private fun runQuery(body: JSONObject): List<Pair<String, Map<String, Any?>>> {
         val url = "${documentsBase()}:runQuery"
-        val raw = requestRaw("POST", url, body.toString(), settings.idToken)
+        // بلا جلسة يُرسل الاستعلام دون رمز؛ القواعد تسمح بقراءة
+        // الكتالوج العام فقط، وبقية الاستعلامات تسبقها ensureFreshToken.
+        val bearer = settings.idToken.takeIf { settings.isSignedIn }
+        val raw = requestRaw("POST", url, body.toString(), bearer)
         val result = mutableListOf<Pair<String, Map<String, Any?>>>()
         try {
             val array = JSONArray(raw)

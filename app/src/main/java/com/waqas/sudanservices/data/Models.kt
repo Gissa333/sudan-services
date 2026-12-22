@@ -262,6 +262,28 @@ object OrderLogic {
         }
 
     private val ITEM_LINE = Regex("""(\d+)\s*×\s*(.+?)\s*—\s*(\d+)""")
+
+    /**
+     * بصمة قائمة «طلباتي» كما تُعرض: المعرّف والعنوان والنوع
+     * والوقت والمجموع والحالة واسم المندوب، بترتيب القائمة
+     * نفسه. موقع المندوب الحي وطوابع التحديث خارجها فلا تُعاد
+     * رسم القائمة (ولا ينقطع تمريرها) مع كل نبضة إن لم يتغير
+     * المعروض فعليًا؛ شاشة التتبع لها تحديثها الحي الخاص.
+     */
+    fun listFingerprint(orders: List<Order>): Int {
+        var hash = 17
+        for (order in orders) {
+            hash = 31 * hash + order.id.hashCode()
+            hash = 31 * hash + order.serverId.hashCode()
+            hash = 31 * hash + order.title.hashCode()
+            hash = 31 * hash + order.type.hashCode()
+            hash = 31 * hash + order.createdAt.hashCode()
+            hash = 31 * hash + order.total.hashCode()
+            hash = 31 * hash + order.effectiveStatus().hashCode()
+            hash = 31 * hash + order.courierName.hashCode()
+        }
+        return hash
+    }
 }
 
 enum class SchoolPlan(val label: String) {
