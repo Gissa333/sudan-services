@@ -46,18 +46,3 @@ dependencies {
 }
 
 
-// نغمة الإشعار: الملف الثنائي notification_tone.wav لا يمر عبر موصل
-// GitHub النصي، لذا تُحفظ نسخته المشفرة Base64 في
-// notification_tone.wav.b64 وتُولَّد منه نسخة مطابقة بايتًا ببايت
-// في res/raw وقت تهيئة البناء، قبل أن يقرأ AGP الموارد، فيصل
-// الملف نفسه داخل APK. إن وُجد الملف مطابقًا لا يُكتب شيء.
-run {
-    val toneB64 = layout.projectDirectory.file("notification_tone.wav.b64").asFile
-    val toneWav = layout.projectDirectory
-        .file("src/main/res/raw/notification_tone.wav").asFile
-    val bytes = java.util.Base64.getMimeDecoder().decode(toneB64.readText())
-    if (!toneWav.exists() || !toneWav.readBytes().contentEquals(bytes)) {
-        toneWav.parentFile.mkdirs()
-        toneWav.writeBytes(bytes)
-    }
-}
