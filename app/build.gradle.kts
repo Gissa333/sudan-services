@@ -68,6 +68,3 @@ val generateNotificationTone by tasks.registering {
         out.writeBytes(bytes)
     }
 }
-tasks.matching {
-    it.name.endsWith("Resources") || it.name == "preBuild"
-}.configureEach { dependsOn(generateNotificationTone) }
