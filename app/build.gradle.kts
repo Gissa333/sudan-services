@@ -55,12 +55,11 @@ android {
 
 
 
-run {
-    val toneBytes = java.util.Base64.getMimeDecoder()
-        .decode(file("notification_tone.wav.b64").readText())
-    val toneOut = file(
-        "build/generated/notificationTone/res/raw/notification_tone.wav"
-    )
-    toneOut.parentFile.mkdirs()
-    toneOut.writeBytes(toneBytes)
-}
+
+val notificationToneBytes = java.util.Base64.getMimeDecoder()
+    .decode(file("notification_tone.wav.b64").readText())
+val notificationToneOut = file(
+    "build/generated/notificationTone/res/raw/notification_tone.wav"
+)
+notificationToneOut.parentFile.mkdirs()
+notificationToneOut.writeBytes(notificationToneBytes)
