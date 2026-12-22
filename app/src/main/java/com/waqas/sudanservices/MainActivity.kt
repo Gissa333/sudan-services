@@ -421,7 +421,7 @@ class MainActivity : Activity() {
     /** نغمة الإشعار الهادئة المدمجة في التطبيق. */
     private fun orderNotificationSoundUri(): Uri = Uri.parse(
         ContentResolver.SCHEME_ANDROID_RESOURCE + "://" + packageName +
-            "/raw/notification_tone"
+            "/" + R.raw.notification_tone
     )
 
     /**
